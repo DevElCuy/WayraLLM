@@ -202,6 +202,18 @@ python air_llm/examples/benchmark_expert_cache.py --expert-cache-backend slot --
 
 The benchmark pins the Phi-3.5-MoE-instruct checkpoint and records generated token IDs, timing,
 and peak memory. This checkpoint and its layer splits can together take roughly 156 GiB of disk.
+Before downloading the weights, obtain `config.json` and `model.safetensors.index.json` from the
+same checkpoint revision and run the metadata-only startup estimate:
+
+```bash
+python air_llm/examples/preflight_phimoe_slots.py /path/to/metadata \
+    --cache-mib 768 --vram-total-mib 4080 --vram-free-mib 4080 --disk-path .
+```
+
+This example deliberately uses all VRAM as an optimistic bound: the published Phi-3.5-MoE
+checkpoint needs about 4,629 MiB at this slot budget, so it cannot run that configuration on the
+4 GB RX 6400. Use measured free VRAM for a real preflight. Passing the estimate is not a guarantee
+of fit during generation.
 
 ## MacOS
 
