@@ -84,7 +84,8 @@ class AirLLMBaseModel:
     def __init__(self, model_local_path_or_repo_id, device=None, dtype=None, max_seq_len=512,
                  layer_shards_saving_path=None, profiling_mode=False, compression=None,
                  hf_token=None, prefetching=True, delete_original=False,
-                 install_hooks=True, load_resident=True, clean_memory_per_layer=True):
+                 install_hooks=True, load_resident=True, clean_memory_per_layer=True,
+                 direct_io=False):
         """
         Parameters
         ----------
@@ -125,6 +126,11 @@ class AirLLMBaseModel:
             this costs seconds per generated token. False makes decoding several times faster
             for small and mid-size models, at the cost of a somewhat higher peak VRAM because the
             CUDA cache is no longer emptied between layers.
+        direct_io: bool, optional
+            read each streamed layer shard straight into pinned host memory with O_DIRECT
+            instead of going through the page cache and then copying. One pass over the data
+            instead of two, which is faster when the disk is the bottleneck and avoids using
+            the page cache as an intermediate on low-RAM hosts. Off by default.
         """
 
         self.profiling_mode = profiling_mode
@@ -134,6 +140,7 @@ class AirLLMBaseModel:
         self.total_gpu_loading_time = None
         self.total_compression_overhead_time = None
         self.hf_quantizer = None
+        self.direct_io = direct_io
 
         if compression is not None and not bitsandbytes_installed:
             raise ImportError('WARNING: bitsandbytes not found. Compression needs bitsandbytes. '
@@ -437,7 +444,8 @@ class AirLLMBaseModel:
 
     def load_layer_to_cpu(self, layer_name):
         t = time.time()
-        load_layer_output = load_layer(self.checkpoint_path, layer_name, self.profiling_mode)
+        load_layer_output = load_layer(self.checkpoint_path, layer_name, self.profiling_mode,
+                                       direct_io=self.direct_io)
         elapsed_time = time.time() - t
 
         if self.profiling_mode:
@@ -448,12 +456,14 @@ class AirLLMBaseModel:
         else:
             state_dict = load_layer_output
 
-        if self.prefetching and torch.cuda.is_available():
+        if self.prefetching and torch.cuda.is_available() and not self.direct_io:
             # pin_memory() returns a pinned copy rather than pinning in place, so the result has to
             # be kept for the faster host->device copy to actually happen. Pinned memory can't be
             # paged out, so we only spend it on layers small enough to be safe: a frontier MoE
             # checkpoint has ~17GB layers, and with prefetching two are in flight at once, which
             # would lock up ~34GB of RAM for a copy that is dwarfed by the disk read anyway.
+            # direct_io already lands the tensors in one pinned buffer, so re-pinning here would
+            # copy them a second time and undo the gain.
             total_bytes = sum(v.numel() * v.element_size() for v in state_dict.values())
             if total_bytes <= self.max_pinned_layer_bytes:
                 try:

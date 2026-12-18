@@ -451,9 +451,106 @@ def load_layer_subset(local_path, layer_name, keys):
     return out
 
 
-def load_layer(local_path, layer_name, profiling=False):
+_DIRECT_IO_ALIGN = 512
+
+_SAFETENSORS_DTYPES = {
+    "BOOL": torch.bool,
+    "U8": torch.uint8,
+    "I8": torch.int8,
+    "I16": torch.int16,
+    "U16": torch.uint16,
+    "I32": torch.int32,
+    "U32": torch.uint32,
+    "I64": torch.int64,
+    "U64": torch.uint64,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F32": torch.float32,
+    "F64": torch.float64,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+}
+
+
+def _load_layer_direct_pinned(shard_path, workers=4, chunk_bytes=4 * 1024 * 1024):
+    """Read a safetensors shard straight into pinned host memory with O_DIRECT.
+
+    The default loader mmaps the shard, faults it through the page cache, then copies every
+    tensor into pinned memory to speed up the host-to-device copy. That is two passes over
+    the data (disk -> page cache -> pinned). O_DIRECT reads land in the pinned buffer in one
+    pass, which matters most on the low-RAM machines AirLLM targets: the page cache is not
+    used as an intermediate, so a layer no longer has to fit twice.
+
+    Returns tensors that are views over one pinned buffer, so the whole shard is pinned with
+    a single allocation instead of a pin_memory() per tensor.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    shard_path = str(shard_path)
+    size = os.path.getsize(shard_path)
+    with open(shard_path, "rb") as handle:
+        header_len = int.from_bytes(handle.read(8), "little")
+        header = json.loads(handle.read(header_len))
+    data_start = 8 + header_len
+
+    raw = torch.empty(size, dtype=torch.uint8, pin_memory=torch.cuda.is_available())
+    view = memoryview(raw.numpy())
+
+    # O_DIRECT needs 512-byte aligned offsets and lengths, so the unaligned tail is read buffered.
+    aligned_size = size - (size % _DIRECT_IO_ALIGN)
+    workers = max(1, min(workers, aligned_size // chunk_bytes or 1))
+    step = ((aligned_size // workers) // chunk_bytes) * chunk_bytes
+
+    def read_region(index):
+        offset = index * step
+        length = step if index < workers - 1 else aligned_size - offset
+        fd = os.open(shard_path, os.O_RDONLY | os.O_DIRECT)
+        try:
+            done = 0
+            while done < length:
+                want = min(chunk_bytes, length - done)
+                want -= want % _DIRECT_IO_ALIGN
+                if want <= 0:
+                    break
+                got = os.preadv(fd, [view[offset + done:offset + done + want]], offset + done)
+                if got <= 0:
+                    break
+                done += got
+        finally:
+            os.close(fd)
+
+    if workers == 1:
+        read_region(0)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(read_region, range(workers)))
+
+    if aligned_size < size:
+        with open(shard_path, "rb") as handle:
+            handle.seek(aligned_size)
+            tail = handle.read(size - aligned_size)
+        raw[aligned_size:] = torch.frombuffer(bytearray(tail), dtype=torch.uint8)
+    view.release()
+
+    state_dict = {}
+    for name, meta in header.items():
+        if name == "__metadata__":
+            continue
+        begin, end = meta["data_offsets"]
+        dtype = _SAFETENSORS_DTYPES.get(meta["dtype"])
+        if dtype is None:
+            raise ValueError(f"unsupported dtype {meta['dtype']} in {shard_path}")
+        state_dict[name] = raw[data_start + begin:data_start + end].view(dtype).view(*meta["shape"])
+    return state_dict
+
+
+def load_layer(local_path, layer_name, profiling=False, direct_io=False):
     #layer_state_dict = load_file(Path(local_path) / (layer_name + ".safetensors"), device="cpu")
-    layer_state_dict = ModelPersister.get_model_persister().load_model(layer_name, local_path)
+    if direct_io:
+        layer_state_dict = _load_layer_direct_pinned(
+            Path(local_path) / (layer_name + ".safetensors"))
+    else:
+        layer_state_dict = ModelPersister.get_model_persister().load_model(layer_name, local_path)
 
     if profiling:
         t = time.process_time()
