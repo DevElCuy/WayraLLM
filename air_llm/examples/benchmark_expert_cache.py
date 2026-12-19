@@ -33,7 +33,11 @@ def parse_args():
         default="none",
     )
     parser.add_argument("--expert-cache-format", choices=("native", "nf4"), default="native",
-                        help="NF4 packs only OLMoE slot-bank experts")
+                        help="NF4 packs slot-bank experts (OLMoE and PhiMoE)")
+    parser.add_argument("--expert-cache-blocksizes", default=None,
+                        help="NF4 block sizes: one integer for gate/up/down, or GATE,UP,DOWN "
+                             "(default 64,64,32; lower values trade bytes and transfer time for "
+                             "quality)")
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--max-new-tokens", type=int, default=8)
     parser.add_argument("--max-seq-len", type=int, default=128)
@@ -109,6 +113,9 @@ def main():
     model_path = resolve_model_path(args.model, args.revision, args.hf_cache_dir)
     args.shard_dir.mkdir(parents=True, exist_ok=True)
     format_kwargs = {"expert_cache_format": args.expert_cache_format} if args.expert_cache_format != "native" else {}
+    if args.expert_cache_blocksizes:
+        parts = [int(part) for part in args.expert_cache_blocksizes.split(",")]
+        format_kwargs["expert_cache_blocksizes"] = parts[0] if len(parts) == 1 else tuple(parts)
     load_started = time.perf_counter()
     model = AutoModel.from_pretrained(
         str(model_path),
@@ -220,6 +227,7 @@ def main():
         "expert_cache_gb": args.expert_cache_gb,
         "expert_cache_backend": args.expert_cache_backend,
         "expert_cache_format": args.expert_cache_format,
+        "expert_cache_blocksizes": args.expert_cache_blocksizes,
         "prompt": args.prompt,
         "input_tokens": input_ids.shape[-1],
         "max_new_tokens": args.max_new_tokens,

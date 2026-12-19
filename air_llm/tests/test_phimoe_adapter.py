@@ -171,11 +171,11 @@ class TestPhiMoEStreamedExperts(unittest.TestCase):
         )
 
 
-def _make_checkpoint(path, *, packed=False):
+def _make_checkpoint(path, *, packed=False, hidden=16, intermediate=24):
     from transformers import AutoModelForCausalLM, PhimoeConfig
 
     torch.manual_seed(11)
-    config = PhimoeConfig(vocab_size=32, hidden_size=16, intermediate_size=24,
+    config = PhimoeConfig(vocab_size=32, hidden_size=hidden, intermediate_size=intermediate,
                           num_attention_heads=2, num_key_value_heads=2, num_hidden_layers=2,
                           num_local_experts=3, num_experts_per_tok=2, tie_word_embeddings=False,
                           eos_token_id=None, pad_token_id=0)
@@ -248,6 +248,43 @@ class TestPhiMoECheckpoint(unittest.TestCase):
                 self.assertLessEqual(stats['resident_bytes'], stats['capacity_bytes'])
             finally:
                 runtime.close()
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'requires a CUDA-compatible GPU')
+    def test_nf4_slot_matches_explicitly_dequantized_checkpoint(self):
+        from airllm.expert_nf4 import NF4ExpertWeights
+
+        device = torch.device('cuda:0')
+        try:
+            codec = NF4ExpertWeights(device, torch.float16)
+        except (ImportError, RuntimeError) as exc:
+            self.skipTest(str(exc))
+
+        with tempfile.TemporaryDirectory() as path, torch.no_grad():
+            ref = _make_checkpoint(path, hidden=64, intermediate=128).to(device)
+            # Quantize each projection separately, matching the published checkpoint layout and
+            # the adapter's default block sizes (gate/up 64, down 32).
+            for layer in ref.model.layers:
+                for experts, block in ((layer.mlp.experts.gate_up_proj, 64),
+                                       (layer.mlp.experts.down_proj, 32)):
+                    for expert in experts:
+                        for projection in expert.split(128):
+                            q, state = codec.bnb.quantize_nf4(projection.contiguous(), blocksize=block)
+                            projection.copy_(codec.bnb.dequantize_nf4(q, state))
+            slot = AutoModel.from_pretrained(path, device=device, dtype=torch.float16,
+                                             expert_cache_backend='slot', expert_cache_format='nf4',
+                                             expert_cache_gb=0.000015)
+            self.addCleanup(slot._expert_slot_runtime.close)
+            tokens = torch.tensor([[1, 2, 3]], device=device)
+            for ids in (tokens, tokens[:, -1:]):
+                torch.testing.assert_close(slot(ids, use_cache=False).logits,
+                                           ref(ids, use_cache=False).logits, atol=1e-3, rtol=1e-2)
+            torch.testing.assert_close(slot.generate(tokens, max_new_tokens=4, do_sample=False),
+                                       ref.generate(tokens, max_new_tokens=4, do_sample=False))
+            stats = slot.get_expert_cache_stats()
+            self.assertEqual(stats['weight_format'], 'nf4')
+            self.assertEqual(stats['slot_count'], 1)
+            self.assertGreater(stats['prefill_skips'], 0)
+            self.assertGreater(stats['bypasses'], 0)
 
 
 if __name__ == "__main__":

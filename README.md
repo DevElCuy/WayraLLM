@@ -266,6 +266,30 @@ python air_llm/examples/benchmark_expert_cache.py \
     --prompt '1, 2, 3, 4, 5, 6,' --max-new-tokens 32
 ```
 
+PhiMoE also accepts `expert_cache_format="nf4"` for its numbered `w1`/`w2`/`w3` experts.
+The same option is not a free speedup: with **real layer-0 weights** (`Phi-3.5-MoE`, 16 experts,
+FP16, RX 6400), NF4 cuts the host bank from 24.0 to 6.75 GiB and a decode-step miss from 47.3
+to 13.8 ms, but the relative error against a float32 reference grows from 0.03% (FP16) to 3.9%.
+That weight error is close to the 4-bit Gaussian rate-distortion floor (~9.8%), so the codec is
+near its limit. A calibration-only GPTQ pass cut held-out per-block error 23% in isolation, but
+on a full 16-layer OLMoE model it made perplexity worse than plain NF4 (11.22 vs 11.13, BF16
+10.86 on 4096 wikitext tokens), so it is not shipped.
+
+The quality cost is small and tunable. By default the NF4 codec uses block size 64 on gate/up
+and **32 on `down_proj`** (`expert_cache_blocksizes=(64, 64, 32)`), because the down projection
+carries most of the error. Pass `expert_cache_blocksizes` (one integer, or a three-tuple) to
+change it, or `--expert-cache-blocksizes` to the benchmark. Full 16-layer OLMoE perplexity on
+4096 wikitext tokens (BF16: 10.857):
+
+| NF4 blocks (gate/up/down) | PPL | vs BF16 | Expert size | Decode miss |
+|---|---:|---:|---:|---:|
+| 64/64/64 | 11.127 | +2.49% | 42.19 MiB | 12.82 ms |
+| **64/64/32 (default)** | **11.060** | **+1.87%** | **43.75 MiB** | **13.19 ms** |
+| 32/32/32 | 11.045 | +1.74% | 46.88 MiB | 14.17 ms |
+
+Sizes and miss times are one PhiMoE expert on the RX 6400; perplexities are OLMoE. The default
+recovers about 25% of the quality gap for +3.7% bytes and +2.9% miss time.
+
 ## MacOS
 
 Install this fork as shown in [Quickstart](#quickstart) and run the code the same as on Linux. See more in [Quick Start](#quickstart).

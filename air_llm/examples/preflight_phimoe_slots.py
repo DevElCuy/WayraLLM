@@ -10,8 +10,11 @@ MIB = 1 << 20
 GIB = 1 << 30
 
 
-def estimate(config, index, *, cache_bytes, vram_total_bytes, vram_free_bytes):
-    """Use the checkpoint's tensor payload size for a uniform FP16/BF16 layout."""
+def estimate(config, index, *, cache_bytes, vram_total_bytes, vram_free_bytes,
+             expert_cache_format="native"):
+    """Estimate a uniform numbered expert bank without reading tensors."""
+    if expert_cache_format not in ("native", "nf4"):
+        raise ValueError("expert_cache_format must be 'native' or 'nf4'")
     if config.get("model_type") != "phimoe" or config.get("torch_dtype") not in (
         "float16", "bfloat16"
     ) or config.get("quantization_config"):
@@ -30,12 +33,18 @@ def estimate(config, index, *, cache_bytes, vram_total_bytes, vram_free_bytes):
     indexed = {key for key in index["weight_map"] if ".experts." in key}
     if indexed != expected:
         raise ValueError("index does not match the numbered PhiMoE expert layout")
-    expert_bytes = 2 * 3 * hidden * intermediate
-    bank_bytes = layers * experts * expert_bytes
+    per_expert = 3 * hidden * intermediate
     checkpoint_bytes = index["metadata"]["total_size"]
-    dense_bytes = checkpoint_bytes - bank_bytes
+    dense_bytes = checkpoint_bytes - layers * experts * (2 * per_expert)
     if dense_bytes <= 0:
         raise ValueError("index metadata leaves no dense checkpoint payload")
+    expert_bytes = 2 * per_expert
+    if expert_cache_format == "nf4":
+        if hidden % 64 or intermediate % 64:
+            raise ValueError("NF4 slots require expert input widths divisible by 64")
+        # Like NF4ExpertWeights: packed nibbles and one FP32 scale per block, no nested quant.
+        expert_bytes = per_expert // 2 + 4 * (per_expert // 64)
+    bank_bytes = layers * experts * expert_bytes
     slots = cache_bytes // expert_bytes
     if slots < 1:
         raise ValueError(f"GPU cache budget must fit one expert ({expert_bytes / MIB:g} MiB)")
@@ -44,9 +53,11 @@ def estimate(config, index, *, cache_bytes, vram_total_bytes, vram_free_bytes):
     reserve_bytes = max(512 * MIB, vram_total_bytes // 10)
     required_bytes = dense_bytes + slots * expert_bytes + scratch_bytes + reserve_bytes
     return {
+        "expert_cache_format": expert_cache_format,
         "checkpoint_payload_bytes": checkpoint_bytes,
         "original_plus_splits_payload_estimate_bytes": checkpoint_bytes * 2,
         "eager_host_expert_bytes": bank_bytes,
+        "host_startup_required_bytes_estimate": bank_bytes + scratch_bytes + 2 * GIB,
         "expert_bytes": expert_bytes,
         "dense_bytes_estimate": dense_bytes,
         "gpu_slots": slots,
@@ -63,6 +74,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("metadata_dir", type=Path, help="Directory with config.json and model.safetensors.index.json")
     parser.add_argument("--cache-mib", type=int, required=True)
+    parser.add_argument("--expert-cache-format", choices=("native", "nf4"), default="native")
     parser.add_argument("--vram-total-mib", type=int, required=True)
     parser.add_argument("--vram-free-mib", type=int, required=True, help="Measured free VRAM, or total for an optimistic bound")
     parser.add_argument("--disk-path", type=Path, help="Check space for originals plus splits on this existing filesystem")
@@ -74,6 +86,7 @@ def main():
             cache_bytes=args.cache_mib * MIB,
             vram_total_bytes=args.vram_total_mib * MIB,
             vram_free_bytes=args.vram_free_mib * MIB,
+            expert_cache_format=args.expert_cache_format,
         )
         if args.disk_path is not None:
             free = shutil.disk_usage(args.disk_path).free

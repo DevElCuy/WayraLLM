@@ -6,10 +6,10 @@ import math
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 from transformers.activations import ACT2FN
 
 from .airllm_base import AirLLMBaseModel
+from .expert_dispatch import GatedExpertDispatch
 from .utils import clean_memory, default_device, layer_tensor_names
 
 
@@ -41,83 +41,11 @@ class OlmoeStreamedExpert(nn.Module):
         return self.down_proj(self.act_fn(self.gate_proj(hidden_states)) * self.up_proj(hidden_states))
 
 
-class OlmoeStreamedExperts(nn.Module):
-    """Indexed expert collection with Transformers' packed-bank calling convention.
-
-    Numeric child names produce state-dict paths such as
-    ``mlp.experts.3.gate_proj.weight``, matching the published OLMoE checkpoint.
-    """
+class OlmoeStreamedExperts(GatedExpertDispatch):
+    """Preserve the checkpoint's numbered ``mlp.experts`` children."""
 
     def __init__(self, config):
-        super().__init__()
-        self.num_experts = _expert_count(config)
-        self._airllm_slot_runtime = None
-        self._airllm_layer_idx = None
-        self._airllm_weight_codec = None
-        for expert_idx in range(self.num_experts):
-            self.add_module(str(expert_idx), OlmoeStreamedExpert(config))
-
-    def __len__(self):
-        return self.num_experts
-
-    def __getitem__(self, expert_idx):
-        return self._modules[str(int(expert_idx))]
-
-    def _slot_mlp(self, hidden_states, expert_idx, weights):
-        act = self[expert_idx].act_fn
-        if self._airllm_weight_codec is not None:
-            return self._airllm_weight_codec.gated_mlp(hidden_states, weights, act)
-        gate, up, down = weights
-        return F.linear(act(F.linear(hidden_states, gate)) * F.linear(hidden_states, up), down)
-
-    def forward(self, hidden_states, top_k_index, top_k_weights):
-        final_hidden_states = torch.zeros_like(hidden_states)
-        runtime = self._airllm_slot_runtime
-        if runtime is not None and hidden_states.shape[0] == 1:
-            # The router returns unique IDs per token. Read them back once: no one-hot mask,
-            # per-expert dynamic where(), or gather/scatter is needed for a single token.
-            positions = {expert: pos for pos, expert in enumerate(top_k_index[0].tolist())}
-
-            def execute_decode(expert_idx, weights):
-                output = self._slot_mlp(hidden_states, expert_idx, weights)
-                weighted = output * top_k_weights[0, positions[expert_idx]]
-                final_hidden_states.add_(weighted.to(final_hidden_states.dtype))
-
-            # Match the original ascending-ID accumulation order and LRU access order.
-            runtime.execute(self._airllm_layer_idx, sorted(positions), admit=True, callback=execute_decode)
-            return final_hidden_states
-
-        # Group routes with one counts readback per layer, rather than a dynamic GPU where()
-        # (and synchronization) for every expert. Flatten in [top-k, token] order to preserve
-        # the previous dispatch's input row order within each expert.
-        flat_ids = top_k_index.T.reshape(-1)
-        order = flat_ids.argsort(stable=True)
-        counts = flat_ids.new_zeros(self.num_experts).scatter_add_(
-            0, flat_ids, torch.ones_like(flat_ids),
-        ).tolist()
-        token_indices = order.remainder(hidden_states.shape[0])
-        route_scores = top_k_weights.T.reshape(-1).index_select(0, order).unsqueeze(-1)
-        groups = {}
-        start = 0
-        for expert, count in enumerate(counts):
-            if count:
-                groups[expert] = slice(start, start + count)
-                start += count
-
-        def execute_group(expert, weights=None):
-            rows = groups[expert]
-            tokens = token_indices[rows]
-            inputs = hidden_states.index_select(0, tokens)
-            output = self[expert](inputs) if weights is None else self._slot_mlp(inputs, expert, weights)
-            final_hidden_states.index_add_(0, tokens, (output * route_scores[rows]).to(final_hidden_states.dtype))
-
-        if runtime is None:
-            for expert in groups:
-                execute_group(expert)
-        else:
-            # Multi-token forwards use scratch slots without evicting decode experts.
-            runtime.execute(self._airllm_layer_idx, groups, admit=False, callback=execute_group)
-        return final_hidden_states
+        super().__init__(_expert_count(config), lambda: OlmoeStreamedExpert(config))
 
 
 class AirLLMOlmoe(AirLLMBaseModel):
@@ -133,15 +61,26 @@ class AirLLMOlmoe(AirLLMBaseModel):
 
     def __init__(self, model_local_path_or_repo_id, device=None, *args,
                  expert_cache_backend="none", expert_cache_gb=0.0, expert_cache_format="native",
-                 **kwargs):
-        """Opt into slots with a GiB budget; ``expert_cache_format='nf4'`` packs experts only."""
+                 expert_cache_blocksizes=None, **kwargs):
+        """Opt into slots with a GiB budget; ``expert_cache_format='nf4'`` packs experts only.
+
+        ``expert_cache_blocksizes`` optionally sets NF4 block sizes for (gate, up, down), or one
+        integer for all three.
+        """
         if expert_cache_backend not in ("none", "slot"):
             raise ValueError("expert_cache_backend must be 'none' or 'slot'")
         if expert_cache_format not in ("native", "nf4"):
             raise ValueError("expert_cache_format must be 'native' or 'nf4'")
         if expert_cache_format != "native" and expert_cache_backend != "slot":
             raise ValueError("expert_cache_format='nf4' requires expert_cache_backend='slot'")
+        if expert_cache_blocksizes is not None and expert_cache_format != "nf4":
+            raise ValueError("expert_cache_blocksizes requires expert_cache_format='nf4'")
         self._expert_cache_format = expert_cache_format
+        # Default: keep gate/up at 64 and spend the extra scale bits only on the down
+        # projection, which carries most of the quantization error.
+        if expert_cache_format == "nf4" and expert_cache_blocksizes is None:
+            expert_cache_blocksizes = (64, 64, 32)
+        self._expert_cache_blocksizes = expert_cache_blocksizes
         try:
             budget_bytes = float(expert_cache_gb) * 1024 ** 3
         except (TypeError, ValueError, OverflowError) as exc:
@@ -183,7 +122,8 @@ class AirLLMOlmoe(AirLLMBaseModel):
         if self._expert_cache_format == "nf4":
             from .expert_nf4 import NF4ExpertWeights
 
-            weight_codec = NF4ExpertWeights(self.device, self.running_dtype)
+            weight_codec = NF4ExpertWeights(self.device, self.running_dtype,
+                                            blocksizes=self._expert_cache_blocksizes)
         self._setup_expert_streaming(install_hooks=False)
         self._expert_slot_runtime = install_phimoe_slots(
             self, self._slot_budget_bytes, weight_codec=weight_codec,

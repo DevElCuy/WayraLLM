@@ -23,10 +23,11 @@ class TestPhiMoESlotPreflight(unittest.TestCase):
             },
         }
 
-    def estimate(self, cache_mib, free_mib=4080):
+    def estimate(self, cache_mib, free_mib=4080, weight_format='native'):
         return preflight.estimate(
             self.config, self.index, cache_bytes=cache_mib * preflight.MIB,
             vram_total_bytes=4080 * preflight.MIB, vram_free_bytes=free_mib * preflight.MIB,
+            expert_cache_format=weight_format,
         )
 
     def test_documented_budget_fails_even_with_all_vram_free(self):
@@ -38,6 +39,16 @@ class TestPhiMoESlotPreflight(unittest.TestCase):
     def test_one_slot_requires_nearly_all_free_vram(self):
         self.assertTrue(self.estimate(150)["gpu_startup_budget_passes_estimate"])
         self.assertFalse(self.estimate(150, free_mib=4028)["gpu_startup_budget_passes_estimate"])
+
+    def test_nf4_sizes_slots_and_host_bank_but_not_dense_or_disk(self):
+        native = self.estimate(150)
+        result = self.estimate(380, free_mib=4046, weight_format='nf4')
+        self.assertEqual(result['gpu_slots'], 9)
+        self.assertTrue(result['gpu_startup_budget_passes_estimate'])
+        self.assertEqual(result['expert_bytes'], native['expert_bytes'] * 9 // 32)
+        self.assertEqual(result['eager_host_expert_bytes'], native['eager_host_expert_bytes'] * 9 // 32)
+        for name in ('dense_bytes_estimate', 'original_plus_splits_payload_estimate_bytes'):
+            self.assertEqual(result[name], native[name])
 
     def test_subslot_budget_and_invalid_layout(self):
         with self.assertRaisesRegex(ValueError, "fit one expert"):

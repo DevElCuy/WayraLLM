@@ -21,8 +21,31 @@ class TestNF4ExpertWeights(unittest.TestCase):
             self.skipTest(str(exc))
 
     def test_incompatible_width_rejected(self):
-        with self.assertRaisesRegex(ValueError, 'divisible by 64'):
+        with self.assertRaisesRegex(ValueError, 'divisible by the block size'):
             self.codec.storage_specs(((64, 32), (64, 32), (32, 64)))
+
+    def test_per_projection_blocksizes_pack_with_their_own_scale_slices(self):
+        codec = NF4ExpertWeights(self.device, torch.float16, blocksizes=(64, 64, 32))
+        shapes = ((64, 128), (64, 128), (128, 64))
+        specs = codec.storage_specs(shapes)
+        self.assertEqual(codec.blocksizes, (64, 64, 32))
+        # gate/up at 64 add 128 scales each; down at 32 adds 256.
+        self.assertEqual(codec.expert_bytes, (64 * 128 * 3) // 2 + 4 * (128 + 128 + 256))
+        packed = torch.zeros(specs['packed'][0], dtype=specs['packed'][1])
+        absmax = torch.zeros(specs['absmax'][0], dtype=specs['absmax'][1])
+        gen = torch.Generator().manual_seed(7)
+        weights = [torch.randn(shape, generator=gen, dtype=torch.float16) * 0.05 for shape in shapes]
+        for index, weight in enumerate(weights):
+            codec.encode(index, weight, packed, absmax)
+        x = torch.randn(1, 128, generator=gen, dtype=torch.float16).to(self.device)
+        slot = (packed.to(self.device), absmax.to(self.device))
+        with patch.object(codec.bnb, 'dequantize_nf4', side_effect=AssertionError):
+            out = codec.gated_mlp(x, slot, F.silu)
+        refs = [codec.bnb.dequantize_nf4(*codec.bnb.quantize_nf4(w.to(self.device),
+                                                                 blocksize=bs))
+                for w, bs in zip(weights, (64, 64, 32))]
+        expected = F.linear(F.silu(F.linear(x, refs[0])) * F.linear(x, refs[1]), refs[2])
+        torch.testing.assert_close(out, expected, rtol=0.01, atol=0.001)
 
     def test_packed_slot_decode_and_prefill_match_dequantized_weights(self):
         names = ('gate_proj.weight', 'up_proj.weight', 'down_proj.weight')

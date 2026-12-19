@@ -6,10 +6,10 @@ import math
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 from transformers.activations import ACT2FN
 
 from .airllm_base import AirLLMBaseModel
+from .expert_dispatch import GatedExpertDispatch
 from .utils import clean_memory, default_device, layer_tensor_names
 
 
@@ -29,78 +29,13 @@ class PhiMoEStreamedExpert(nn.Module):
         return self.w2(self.act_fn(self.w1(hidden_states)) * self.w3(hidden_states))
 
 
-class PhiMoEStreamedExperts(nn.Module):
-    """Indexed expert collection with Transformers' packed-bank calling convention.
+class PhiMoEStreamedExperts(GatedExpertDispatch):
+    """Preserve the numbered checkpoint keys and legacy native slot order."""
 
-    Numeric child names intentionally produce state-dict paths such as
-    ``block_sparse_moe.experts.3.w1.weight``, matching the published checkpoint and AirLLM's
-    existing per-expert discovery logic.
-    """
+    native_weight_order = (0, 2, 1)  # w1=gate, w3=up, w2=down
 
     def __init__(self, config):
-        super().__init__()
-        self.num_experts = config.num_local_experts
-        self._airllm_slot_runtime = None
-        self._airllm_layer_idx = None
-        for expert_idx in range(self.num_experts):
-            self.add_module(str(expert_idx), PhiMoEStreamedExpert(config))
-
-    def __len__(self):
-        return self.num_experts
-
-    def __getitem__(self, expert_idx):
-        return self._modules[str(int(expert_idx))]
-
-    def forward(self, hidden_states, top_k_index, top_k_weights):
-        final_hidden_states = torch.zeros_like(hidden_states)
-        with torch.no_grad():
-            expert_mask = torch.nn.functional.one_hot(
-                top_k_index, num_classes=self.num_experts
-            ).permute(2, 1, 0)
-            # One device-to-host synchronization per MoE layer is required because Python module
-            # hooks decide which individual expert weights to materialize.
-            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero().flatten().tolist()
-
-        if self._airllm_slot_runtime is None:
-            for expert_idx in expert_hit:
-                top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
-                current_state = hidden_states[token_idx]
-                current_hidden_states = self[expert_idx](current_state)
-                current_hidden_states = current_hidden_states * top_k_weights[
-                    token_idx, top_k_pos, None
-                ]
-                final_hidden_states.index_add_(
-                    0, token_idx, current_hidden_states.to(final_hidden_states.dtype)
-                )
-            return final_hidden_states
-
-        # The native PhiMoE implementation flattens batch and sequence before expert dispatch.
-        # The validation workload is batch one, so one flattened token is decode; larger routed
-        # sets are prefill and use transient scratch slots to avoid polluting the global cache.
-        admit = hidden_states.ndim == 2 and hidden_states.shape[0] == 1
-
-        def execute_one(expert_idx, weights):
-            w1, w2, w3 = weights
-            top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
-            current_state = hidden_states[token_idx]
-            current_hidden_states = F.linear(current_state, w1)
-            current_hidden_states = self[expert_idx].act_fn(current_hidden_states)
-            current_hidden_states = current_hidden_states * F.linear(current_state, w3)
-            current_hidden_states = F.linear(current_hidden_states, w2)
-            current_hidden_states = current_hidden_states * top_k_weights[
-                token_idx, top_k_pos, None
-            ]
-            final_hidden_states.index_add_(
-                0, token_idx, current_hidden_states.to(final_hidden_states.dtype)
-            )
-
-        self._airllm_slot_runtime.execute(
-            self._airllm_layer_idx,
-            expert_hit,
-            admit=admit,
-            callback=execute_one,
-        )
-        return final_hidden_states
+        super().__init__(config.num_local_experts, lambda: PhiMoEStreamedExpert(config))
 
 
 class AirLLMPhiMoE(AirLLMBaseModel):
@@ -112,10 +47,27 @@ class AirLLMPhiMoE(AirLLMBaseModel):
     """
 
     def __init__(self, model_local_path_or_repo_id, device=None, *args,
-                 expert_cache_backend='none', expert_cache_gb=0.0, **kwargs):
-        """Use ``expert_cache_backend='slot'`` and an expert-slot budget in GiB to opt in."""
+                 expert_cache_backend='none', expert_cache_gb=0.0, expert_cache_format='native',
+                 expert_cache_blocksizes=None, **kwargs):
+        """Opt into slots with a GiB budget; ``expert_cache_format='nf4'`` packs experts only.
+
+        ``expert_cache_blocksizes`` optionally sets NF4 block sizes for (gate, up, down), or one
+        integer for all three.
+        """
         if expert_cache_backend not in ('none', 'slot'):
             raise ValueError("expert_cache_backend must be 'none' or 'slot'")
+        if expert_cache_format not in ('native', 'nf4'):
+            raise ValueError("expert_cache_format must be 'native' or 'nf4'")
+        if expert_cache_format != 'native' and expert_cache_backend != 'slot':
+            raise ValueError("expert_cache_format='nf4' requires expert_cache_backend='slot'")
+        if expert_cache_blocksizes is not None and expert_cache_format != 'nf4':
+            raise ValueError("expert_cache_blocksizes requires expert_cache_format='nf4'")
+        self._expert_cache_format = expert_cache_format
+        # Default: keep gate/up at 64 and spend the extra scale bits only on the down
+        # projection, which carries most of the quantization error.
+        if expert_cache_format == 'nf4' and expert_cache_blocksizes is None:
+            expert_cache_blocksizes = (64, 64, 32)
+        self._expert_cache_blocksizes = expert_cache_blocksizes
         try:
             budget_bytes = float(expert_cache_gb) * 1024 ** 3
         except (TypeError, ValueError, OverflowError) as exc:
@@ -145,7 +97,10 @@ class AirLLMPhiMoE(AirLLMBaseModel):
             'norm': 'model.norm',
             'lm_head': 'lm_head',
             'expert_prefix': 'block_sparse_moe.experts',
-            'expert_projections': ('w1.weight', 'w2.weight', 'w3.weight'),
+            # The codec expects gate/up/down; retain the old native order for existing callers.
+            'expert_projections': (('w1.weight', 'w3.weight', 'w2.weight')
+                                   if self._expert_cache_format == 'nf4'
+                                   else ('w1.weight', 'w2.weight', 'w3.weight')),
         }
 
     def _install_expert_backend(self):
@@ -153,8 +108,16 @@ class AirLLMPhiMoE(AirLLMBaseModel):
             return False
         from .expert_slot_cache import install_phimoe_slots
 
+        codec = None
+        if self._expert_cache_format == 'nf4':
+            from .expert_nf4 import NF4ExpertWeights
+
+            codec = NF4ExpertWeights(self.device, self.running_dtype,
+                                     blocksizes=self._expert_cache_blocksizes)
         self._setup_expert_streaming(install_hooks=False)
-        self._expert_slot_runtime = install_phimoe_slots(self, self._slot_budget_bytes)
+        self._expert_slot_runtime = install_phimoe_slots(
+            self, self._slot_budget_bytes, weight_codec=codec,
+        )
         if self._executor is not None:
             self._executor.shutdown()
             self._executor = None
