@@ -1,8 +1,9 @@
 """Fixed-slot expert runtime for memory-constrained MoE inference.
 
 The default per-expert streamer materializes weights on demand and evicts them back to ``meta``.
-This optional PhiMoE backend instead uses a normalized CPU bank, fixed accelerator storage, and
-pinned transfer buffers.
+This optional backend instead uses a normalized CPU bank, fixed accelerator storage, and pinned
+transfer buffers. Projection names come from the adapter (PhiMoE ``w1/w2/w3``, OLMoE
+``gate/up/down``); the bank does not assume one checkpoint layout.
 """
 
 from __future__ import annotations
@@ -123,7 +124,7 @@ class FixedSlotLRU:
 
 
 class ExpertHostBank:
-    """Three contiguous pageable CPU banks indexed by ``(layer, expert)``."""
+    """Contiguous pageable CPU banks indexed by ``(layer, expert)``."""
 
     host_reserve_bytes = 2 * 1024 ** 3
 
@@ -134,12 +135,18 @@ class ExpertHostBank:
         expert_keys,
         expert_param_prefixes,
         dtype: torch.dtype,
+        projection_names: Iterable[str] | None = None,
+        *,
+        weight_codec=None,
     ):
         if dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("slot expert bank supports only float16 or bfloat16 runtime dtype")
 
         self.dtype = dtype
-        self.projection_names = _PROJECTIONS
+        self.projection_names = tuple(_PROJECTIONS if projection_names is None else projection_names)
+        if not self.projection_names or len(set(self.projection_names)) != len(self.projection_names):
+            raise ValueError("slot expert bank requires distinct projection names")
+        self.weight_format = 'native' if weight_codec is None else weight_codec.name
         self._flat_index: dict[ExpertKey, int] = {}
         self._entries = [
             (layer_idx, expert_idx)
@@ -163,10 +170,10 @@ class ExpertHostBank:
                 if not tensor_name.startswith(expected_prefix):
                     raise ValueError(f"expert tensor {tensor_name!r} is outside {prefix!r}")
                 by_projection[tensor_name[len(expected_prefix):]] = tensor_name
-            if set(by_projection) != set(_PROJECTIONS):
+            if set(by_projection) != set(self.projection_names):
                 raise ValueError(
-                    f"PhiMoE expert {layer_idx, expert_idx} must contain exactly "
-                    f"{', '.join(_PROJECTIONS)}; found {sorted(by_projection)}"
+                    f"expert {layer_idx, expert_idx} must contain exactly "
+                    f"{', '.join(self.projection_names)}; found {sorted(by_projection)}"
                 )
             layer_records.setdefault(layer_idx, []).append((expert_idx, by_projection))
 
@@ -198,15 +205,21 @@ class ExpertHostBank:
                                 f"expected {expected}, found {shape}"
                             )
 
-        dtype_bytes = torch.empty((), dtype=dtype).element_size()
-        self.expert_bytes = sum(_numel(metadata[name]) * dtype_bytes for name in _PROJECTIONS)
+        if weight_codec is None:
+            dtype_bytes = torch.empty((), dtype=dtype).element_size()
+            specs = {name: (metadata[name], dtype) for name in self.projection_names}
+            self.expert_bytes = sum(_numel(shape) * dtype_bytes for shape, _ in specs.values())
+        else:
+            specs = weight_codec.storage_specs(tuple(metadata[name] for name in self.projection_names))
+            self.expert_bytes = weight_codec.expert_bytes
+        self.storage_names = tuple(specs)
         self.nbytes = self.expert_bytes * len(self._entries)
         available_host = _available_host_memory_bytes()
         staging_bytes = ExpertSlotRuntime.scratch_slots * self.expert_bytes
         required = self.nbytes + staging_bytes + self.host_reserve_bytes
         if available_host < required:
             raise MemoryError(
-                'insufficient host RAM for PhiMoE slot backend: '
+                'insufficient host RAM for slot backend: '
                 f'need {required / 1024 ** 3:.2f} GiB available '
                 f'({self.nbytes / 1024 ** 3:.2f} GiB bank, '
                 f'{staging_bytes / 1024 ** 3:.2f} GiB staging, 2 GiB reserve), '
@@ -217,8 +230,8 @@ class ExpertHostBank:
         started = time.perf_counter()
         try:
             self.banks = {
-                name: torch.empty((len(self._entries), *metadata[name]), dtype=dtype, device='cpu')
-                for name in _PROJECTIONS
+                name: torch.empty((len(self._entries), *shape), dtype=storage_dtype, device='cpu')
+                for name, (shape, storage_dtype) in specs.items()
             }
             source_tensor_reads = 0
             with torch.no_grad():
@@ -227,14 +240,17 @@ class ExpertHostBank:
                     with safe_open(str(shard), framework="pt") as handle:
                         for expert_idx, projections in records:
                             flat = self._flat_index[(layer_idx, expert_idx)]
-                            for projection in _PROJECTIONS:
-                                self.banks[projection][flat].copy_(
-                                    handle.get_tensor(projections[projection])
-                                )
+                            for index, projection in enumerate(self.projection_names):
+                                tensor = handle.get_tensor(projections[projection])
+                                if weight_codec is None:
+                                    self.banks[projection][flat].copy_(tensor)
+                                else:
+                                    weight_codec.encode(index, tensor, self.banks['packed'][flat],
+                                                        self.banks['absmax'][flat])
                                 source_tensor_reads += 1
         except Exception as exc:
             self.banks = {}
-            raise RuntimeError("failed to build the pageable PhiMoE expert bank") from exc
+            raise RuntimeError("failed to build the pageable expert bank") from exc
 
         self.source_dtypes = tuple(sorted(source_dtypes))
         self.source_tensor_reads = source_tensor_reads
@@ -245,7 +261,7 @@ class ExpertHostBank:
             flat = self._flat_index[key]
         except KeyError as exc:
             raise KeyError(f"unknown expert {key}") from exc
-        return tuple(self.banks[name][flat] for name in _PROJECTIONS)
+        return tuple(self.banks[name][flat] for name in self.storage_names)
 
     @property
     def expert_count(self) -> int:
@@ -340,7 +356,7 @@ class ExpertSlotRuntime:
 
     def _destination_banks(self, request: _ExpertRequest) -> tuple[torch.Tensor, ...]:
         banks = self.cache_banks if request.kind == "cache" else self.scratch_banks
-        return tuple(banks[name][request.index] for name in self.host_bank.projection_names)
+        return tuple(banks[name][request.index] for name in self.host_bank.storage_names)
 
     def _destination_last_use(self, request: _ExpertRequest):
         events = self._cache_last_use if request.kind == "cache" else self._scratch_last_use
@@ -365,9 +381,8 @@ class ExpertSlotRuntime:
             previous_transfer.synchronize()
         started = time.perf_counter()
         with torch.no_grad():
-            for projection, source in zip(self.host_bank.projection_names,
-                                          self.host_bank.tensors(key)):
-                self.staging_banks[projection][lane].copy_(source)
+            for name, source in zip(self.host_bank.storage_names, self.host_bank.tensors(key)):
+                self.staging_banks[name][lane].copy_(source)
         self.host_stage_seconds += time.perf_counter() - started
         self.host_stage_copies += 1
 
@@ -384,11 +399,8 @@ class ExpertSlotRuntime:
             last_use = self._destination_last_use(request)
             if last_use is not None:
                 self.transfer_stream.wait_event(last_use)
-            for projection, destination in zip(
-                self.host_bank.projection_names,
-                self._destination_banks(request),
-            ):
-                destination.copy_(self.staging_banks[projection][lane], non_blocking=True)
+            for name, destination in zip(self.host_bank.storage_names, self._destination_banks(request)):
+                destination.copy_(self.staging_banks[name][lane], non_blocking=True)
             ready = torch.cuda.Event(blocking=False)
             ready.record(self.transfer_stream)
         request.ready_event = ready
@@ -541,6 +553,7 @@ class ExpertSlotRuntime:
         return {
             "enabled": True,
             "backend": "slot",
+            "weight_format": self.host_bank.weight_format,
             "capacity_bytes": self.capacity_bytes,
             "allocated_cache_bytes": self.allocated_cache_bytes,
             "resident_bytes": self.lru.resident_count * self.expert_bytes,
@@ -572,8 +585,13 @@ class ExpertSlotRuntime:
         self._executor.shutdown(wait=True, cancel_futures=True)
 
 
-def install_phimoe_slots(model, capacity_bytes):
-    """Keep the dense weights resident and attach one slot runtime to the PhiMoE layers."""
+def install_phimoe_slots(model, capacity_bytes, *, weight_codec=None):
+    """Keep the dense weights resident and attach one slot runtime to numbered-expert layers.
+
+    Projection order comes from ``layer_names_dict['expert_projections']`` when the adapter sets
+    it, otherwise the PhiMoE ``w1/w2/w3`` names. The adapter's slot callback must unpack weights
+    in that same order.
+    """
     if not model._expert_streaming:
         raise ValueError('slot backend found no per-expert safetensor layout')
     expert_prefix = model.layer_names_dict['expert_prefix']
@@ -606,8 +624,9 @@ def install_phimoe_slots(model, capacity_bytes):
                                      f'{key} is {tensor.get_dtype()}')
                 dense_bytes += _numel(tensor.get_shape()) * dtype_bytes
 
+    projection_names = tuple(model.layer_names_dict.get('expert_projections') or _PROJECTIONS)
     bank = ExpertHostBank(model.checkpoint_path, model.layer_names, model._expert_keys,
-                          prefixes, model.running_dtype)
+                          prefixes, model.running_dtype, projection_names, weight_codec=weight_codec)
     slot_count = capacity_bytes // bank.expert_bytes
     if not slot_count:
         raise ValueError(f'expert_cache_gb is smaller than one {bank.expert_bytes / 1024 ** 2:.2f} MiB expert')
@@ -617,7 +636,7 @@ def install_phimoe_slots(model, capacity_bytes):
     headroom = max(512 * 1024 ** 2, total // 10)
     if dense_bytes + slot_bytes + scratch_bytes + headroom > free:
         raise RuntimeError(
-            'insufficient accelerator memory for PhiMoE slot backend: '
+            'insufficient accelerator memory for slot backend: '
             f'dense={dense_bytes / 1024 ** 2:.1f} MiB, slots={slot_bytes / 1024 ** 2:.1f} MiB, '
             f'scratch={scratch_bytes / 1024 ** 2:.1f} MiB, headroom={headroom / 1024 ** 2:.1f} MiB, '
             f'free={free / 1024 ** 2:.1f} MiB; lower expert_cache_gb or use default streaming'
@@ -647,4 +666,6 @@ def install_phimoe_slots(model, capacity_bytes):
     for idx, container in containers.items():
         container._airllm_slot_runtime = runtime
         container._airllm_layer_idx = idx
+        if weight_codec is not None:
+            container._airllm_weight_codec = weight_codec
     return runtime

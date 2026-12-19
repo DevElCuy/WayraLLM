@@ -1,4 +1,4 @@
-"""Benchmark AirLLM's fixed-slot PhiMoE runtime on a reproducible public model."""
+"""Benchmark WayraLLM's fixed-slot MoE runtime on a reproducible public model."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from pathlib import Path
 
 import torch
 from huggingface_hub import snapshot_download
+from transformers import StoppingCriteria
 
 from airllm import AutoModel
 
@@ -31,6 +32,8 @@ def parse_args():
         choices=("none", "slot"),
         default="none",
     )
+    parser.add_argument("--expert-cache-format", choices=("native", "nf4"), default="native",
+                        help="NF4 packs only OLMoE slot-bank experts")
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--max-new-tokens", type=int, default=8)
     parser.add_argument("--max-seq-len", type=int, default=128)
@@ -82,10 +85,22 @@ def sequences_from(output):
     return output.sequences if hasattr(output, "sequences") else output
 
 
+class FirstToken(StoppingCriteria):
+    def __init__(self, device):
+        self.device = device
+        self.timestamp = None
+
+    def __call__(self, input_ids, scores, **kwargs):
+        if self.timestamp is None:
+            torch.cuda.synchronize(self.device)
+            self.timestamp = time.perf_counter()
+        return torch.zeros(input_ids.shape[0], device=input_ids.device, dtype=torch.bool)
+
+
 def main():
     args = parse_args()
-    if args.repetitions < 1:
-        raise ValueError("--repetitions must be at least one")
+    if min(args.repetitions, args.max_new_tokens) < 1:
+        raise ValueError("--repetitions and --max-new-tokens must be at least one")
     dtype = getattr(torch, args.dtype)
     device = torch.device(args.device)
     if device.type != "cuda" or not torch.cuda.is_available():
@@ -93,6 +108,7 @@ def main():
 
     model_path = resolve_model_path(args.model, args.revision, args.hf_cache_dir)
     args.shard_dir.mkdir(parents=True, exist_ok=True)
+    format_kwargs = {"expert_cache_format": args.expert_cache_format} if args.expert_cache_format != "native" else {}
     load_started = time.perf_counter()
     model = AutoModel.from_pretrained(
         str(model_path),
@@ -103,6 +119,7 @@ def main():
         prefetching=not args.no_prefetch,
         expert_cache_gb=args.expert_cache_gb,
         expert_cache_backend=args.expert_cache_backend,
+        **format_kwargs,
     )
     load_seconds = time.perf_counter() - load_started
 
@@ -142,6 +159,7 @@ def main():
         torch.cuda.reset_peak_memory_stats(device)
         torch.cuda.synchronize(device)
 
+        first = FirstToken(device)
         started = time.perf_counter()
         output = model.generate(
             input_ids,
@@ -150,9 +168,11 @@ def main():
             min_new_tokens=args.max_new_tokens,
             do_sample=False,
             use_cache=True,
+            stopping_criteria=[first],
         )
         torch.cuda.synchronize(device)
-        elapsed = time.perf_counter() - started
+        finished = time.perf_counter()
+        elapsed = finished - started
 
         sequences = sequences_from(output)
         generated = sequences[0, input_ids.shape[-1]:].detach().cpu().tolist()
@@ -172,6 +192,9 @@ def main():
             "generation_seconds": elapsed,
             "generated_tokens": len(generated),
             "tokens_per_second": len(generated) / elapsed,
+            "time_to_first_token_seconds": first.timestamp - started,
+            "decode_tokens_per_second": (len(generated) - 1) / (finished - first.timestamp)
+            if len(generated) > 1 else None,
             "generated_token_ids": generated,
             "peak_allocated_mib": torch.cuda.max_memory_allocated(device) / 1024 ** 2,
             "peak_reserved_mib": torch.cuda.max_memory_reserved(device) / 1024 ** 2,
@@ -196,6 +219,7 @@ def main():
         "prefetch": model.prefetching,
         "expert_cache_gb": args.expert_cache_gb,
         "expert_cache_backend": args.expert_cache_backend,
+        "expert_cache_format": args.expert_cache_format,
         "prompt": args.prompt,
         "input_tokens": input_ids.shape[-1],
         "max_new_tokens": args.max_new_tokens,

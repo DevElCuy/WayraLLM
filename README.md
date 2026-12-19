@@ -215,6 +215,57 @@ checkpoint needs about 4,629 MiB at this slot budget, so it cannot run that conf
 4 GB RX 6400. Use measured free VRAM for a real preflight. Passing the estimate is not a guarantee
 of fit during generation.
 
+### Experimental: packed NF4 expert slots for OLMoE
+
+```python
+import torch
+from airllm import AutoModel
+
+model = AutoModel.from_pretrained(
+    "allenai/OLMoE-1B-7B-0924",
+    device="cuda:0",  # also the PyTorch device spelling on ROCm
+    dtype=torch.float16,
+    expert_cache_backend="slot",
+    expert_cache_gb=1.75,
+    expert_cache_format="nf4",
+)
+```
+
+Requires Transformers 5 and bitsandbytes with a native GPU 4-bit GEMV kernel (tested with
+bitsandbytes 0.50.2 and ROCm on RX 6400). WayraLLM packs the numbered checkpoint experts at
+startup. The host bank, transfer buffers, and device cache stay packed, and single-token
+decode multiplies those packed weights directly. Multi-token prefill expands only the routed
+projections as needed. Dense weights stay at the requested dtype. On OLMoE-1B-7B, the expert
+bank drops from 12 to 3.375 GiB; the uncompressed checkpoint and split files are unchanged.
+
+This opt-in is lossy and separate from `compression='4bit'` (whole-layer shard storage).
+Do not combine them. Use `expert_cache_format="native"` for unquantized slots. FP16 is a tested
+choice for this OLMoE checkpoint and ROCm device, not a safe default for every BF16 model.
+
+RX 6400, FP16 activations, 1.75 GiB cache budget, median of four runs per format:
+
+| Prompt + generated tokens | Native slot decode | NF4 slot decode | End-to-end generation, native → NF4 |
+|---|---:|---:|---:|
+| 12 + 32 | 5.06 tok/s | 17.24 tok/s | 6.87 → 2.19 s |
+| 585 + 16 | 4.23 tok/s | 13.02 tok/s | 6.18 → 3.28 s |
+
+Decode excludes the first token; end-to-end generation includes it but excludes startup. The
+cache held 149 native or 530 packed experts. Peak allocated GPU memory stayed below 2.84 GiB in
+both modes. At the same **149 slots**, an NF4 budget of 502.875 MiB gave **12.23 tok/s** on the
+12 + 32 workload at **1,459 MiB** peak allocation (median of two runs), versus 5.06 tok/s and
+2,760 MiB for native slots. Greedy tokens matched on the two benchmark prompts; a separate
+story prompt diverged. These are smoke checks, not a general quality result.
+
+To compare the formats, run with `--expert-cache-format native` and `nf4`:
+
+```bash
+python air_llm/examples/benchmark_expert_cache.py \
+    --model allenai/OLMoE-1B-7B-0924 --revision 6d84c48581ece794365f2b8e9cfb043c68ade9c5 \
+    --shard-dir /tmp/olmoe-shards --dtype float16 --no-host-warmup \
+    --expert-cache-backend slot --expert-cache-gb 1.75 --expert-cache-format nf4 \
+    --prompt '1, 2, 3, 4, 5, 6,' --max-new-tokens 32
+```
+
 ## MacOS
 
 Install this fork as shown in [Quickstart](#quickstart) and run the code the same as on Linux. See more in [Quick Start](#quickstart).

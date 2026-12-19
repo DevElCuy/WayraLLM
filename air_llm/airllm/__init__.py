@@ -33,6 +33,7 @@ else:
         ("AirLLMMixtral", ".airllm_mixtral"),
         ("AirLLMKimiK3", ".airllm_kimi_k3"),
         ("AirLLMPhiMoE", ".airllm_phimoe"),
+        ("AirLLMOlmoe", ".airllm_olmoe"),
         ("AirLLMQwen3_5", ".airllm_qwen3_5"),
         ("AirLLMQwen4Exp", ".airllm_qwen4_exp"),
         ("AirLLMLoRA", ".airllm_lora"),

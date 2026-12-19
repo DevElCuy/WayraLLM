@@ -145,6 +145,7 @@ class AirLLMPhiMoE(AirLLMBaseModel):
             'norm': 'model.norm',
             'lm_head': 'lm_head',
             'expert_prefix': 'block_sparse_moe.experts',
+            'expert_projections': ('w1.weight', 'w2.weight', 'w3.weight'),
         }
 
     def _install_expert_backend(self):

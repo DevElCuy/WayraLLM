@@ -24,6 +24,7 @@ ARCH_OVERRIDES = {
     "KimiK3ForConditionalGeneration": "AirLLMKimiK3",
     "PhiMoEForCausalLM": "AirLLMPhiMoE",
     "PhimoeForCausalLM": "AirLLMPhiMoE",
+    "OlmoeForCausalLM": "AirLLMOlmoe",
     "Qwen3_5ForConditionalGeneration": "AirLLMQwen3_5",
     "Qwen4ExpForConditionalGeneration": "AirLLMQwen4Exp",
 }
