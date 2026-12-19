@@ -11,10 +11,12 @@ GIB = 1 << 30
 
 
 def estimate(config, index, *, cache_bytes, vram_total_bytes, vram_free_bytes,
-             expert_cache_format="native"):
+             expert_cache_format="native", expert_cache_blocksizes=None):
     """Estimate a uniform numbered expert bank without reading tensors."""
     if expert_cache_format not in ("native", "nf4"):
         raise ValueError("expert_cache_format must be 'native' or 'nf4'")
+    if expert_cache_blocksizes is not None and expert_cache_format != "nf4":
+        raise ValueError("expert_cache_blocksizes requires expert_cache_format='nf4'")
     if config.get("model_type") != "phimoe" or config.get("torch_dtype") not in (
         "float16", "bfloat16"
     ) or config.get("quantization_config"):
@@ -40,10 +42,23 @@ def estimate(config, index, *, cache_bytes, vram_total_bytes, vram_free_bytes,
         raise ValueError("index metadata leaves no dense checkpoint payload")
     expert_bytes = 2 * per_expert
     if expert_cache_format == "nf4":
-        if hidden % 64 or intermediate % 64:
-            raise ValueError("NF4 slots require expert input widths divisible by 64")
+        # Match the PhiMoE adapter default. Blocks sit on each projection's input width:
+        # gate/up over hidden, down over intermediate.
+        blocksizes = expert_cache_blocksizes or (64, 64, 64)
+        if isinstance(blocksizes, int):
+            blocksizes = (blocksizes,) * 3
+        blocksizes = tuple(blocksizes)
+        if len(blocksizes) != 3:
+            raise ValueError("expert_cache_blocksizes must be one integer or three values")
+        widths = (hidden, hidden, intermediate)
+        for width, blocksize in zip(widths, blocksizes):
+            if blocksize <= 0 or width % blocksize:
+                raise ValueError("NF4 slots require expert input widths divisible by the block size")
         # Like NF4ExpertWeights: packed nibbles and one FP32 scale per block, no nested quant.
-        expert_bytes = per_expert // 2 + 4 * (per_expert // 64)
+        gate_blocks = (hidden * intermediate) // blocksizes[0]
+        up_blocks = (hidden * intermediate) // blocksizes[1]
+        down_blocks = (hidden * intermediate) // blocksizes[2]
+        expert_bytes = per_expert // 2 + 4 * (gate_blocks + up_blocks + down_blocks)
     bank_bytes = layers * experts * expert_bytes
     slots = cache_bytes // expert_bytes
     if slots < 1:
@@ -57,6 +72,7 @@ def estimate(config, index, *, cache_bytes, vram_total_bytes, vram_free_bytes,
         "checkpoint_payload_bytes": checkpoint_bytes,
         "original_plus_splits_payload_estimate_bytes": checkpoint_bytes * 2,
         "eager_host_expert_bytes": bank_bytes,
+        "nf4_blocksizes": tuple(blocksizes) if expert_cache_format == "nf4" else None,
         "host_startup_required_bytes_estimate": bank_bytes + scratch_bytes + 2 * GIB,
         "expert_bytes": expert_bytes,
         "dense_bytes_estimate": dense_bytes,
@@ -75,10 +91,16 @@ def main():
     parser.add_argument("metadata_dir", type=Path, help="Directory with config.json and model.safetensors.index.json")
     parser.add_argument("--cache-mib", type=int, required=True)
     parser.add_argument("--expert-cache-format", choices=("native", "nf4"), default="native")
+    parser.add_argument("--expert-cache-blocksizes", default=None,
+                        help="NF4 block sizes: one integer, or GATE,UP,DOWN (default 64,64,64)")
     parser.add_argument("--vram-total-mib", type=int, required=True)
     parser.add_argument("--vram-free-mib", type=int, required=True, help="Measured free VRAM, or total for an optimistic bound")
     parser.add_argument("--disk-path", type=Path, help="Check space for originals plus splits on this existing filesystem")
     args = parser.parse_args()
+    blocksizes = None
+    if args.expert_cache_blocksizes is not None:
+        parts = [int(part) for part in args.expert_cache_blocksizes.split(",")]
+        blocksizes = parts[0] if len(parts) == 1 else tuple(parts)
     try:
         result = estimate(
             json.loads((args.metadata_dir / "config.json").read_text()),
@@ -87,6 +109,7 @@ def main():
             vram_total_bytes=args.vram_total_mib * MIB,
             vram_free_bytes=args.vram_free_mib * MIB,
             expert_cache_format=args.expert_cache_format,
+            expert_cache_blocksizes=blocksizes,
         )
         if args.disk_path is not None:
             free = shutil.disk_usage(args.disk_path).free

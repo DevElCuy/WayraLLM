@@ -47,8 +47,18 @@ class TestPhiMoESlotPreflight(unittest.TestCase):
         self.assertTrue(result['gpu_startup_budget_passes_estimate'])
         self.assertEqual(result['expert_bytes'], native['expert_bytes'] * 9 // 32)
         self.assertEqual(result['eager_host_expert_bytes'], native['eager_host_expert_bytes'] * 9 // 32)
+        self.assertEqual(result['nf4_blocksizes'], (64, 64, 64))
         for name in ('dense_bytes_estimate', 'original_plus_splits_payload_estimate_bytes'):
             self.assertEqual(result[name], native[name])
+
+        # Explicit (64, 64, 32) allocates additional scale bytes for down_proj
+        custom = preflight.estimate(
+            self.config, self.index, cache_bytes=380 * preflight.MIB,
+            vram_total_bytes=4080 * preflight.MIB, vram_free_bytes=4046 * preflight.MIB,
+            expert_cache_format='nf4', expert_cache_blocksizes=(64, 64, 32),
+        )
+        self.assertEqual(custom['nf4_blocksizes'], (64, 64, 32))
+        self.assertGreater(custom['expert_bytes'], result['expert_bytes'])
 
     def test_subslot_budget_and_invalid_layout(self):
         with self.assertRaisesRegex(ValueError, "fit one expert"):

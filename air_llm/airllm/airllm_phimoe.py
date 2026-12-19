@@ -63,10 +63,11 @@ class AirLLMPhiMoE(AirLLMBaseModel):
         if expert_cache_blocksizes is not None and expert_cache_format != 'nf4':
             raise ValueError("expert_cache_blocksizes requires expert_cache_format='nf4'")
         self._expert_cache_format = expert_cache_format
-        # Default: keep gate/up at 64 and spend the extra scale bits only on the down
-        # projection, which carries most of the quantization error.
+        # Full 32-layer PhiMoE perplexity (8192 wikitext tokens) does not reproduce OLMoE's gain
+        # from a smaller down_proj block: all-64 was best (7.368, +0.63% over BF16) and 64/64/32
+        # was worst (7.411, +1.22%), though the pair is not significant at n=16. Keep 64 everywhere.
         if expert_cache_format == 'nf4' and expert_cache_blocksizes is None:
-            expert_cache_blocksizes = (64, 64, 32)
+            expert_cache_blocksizes = (64, 64, 64)
         self._expert_cache_blocksizes = expert_cache_blocksizes
         try:
             budget_bytes = float(expert_cache_gb) * 1024 ** 3

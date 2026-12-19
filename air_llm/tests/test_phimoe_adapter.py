@@ -262,10 +262,10 @@ class TestPhiMoECheckpoint(unittest.TestCase):
         with tempfile.TemporaryDirectory() as path, torch.no_grad():
             ref = _make_checkpoint(path, hidden=64, intermediate=128).to(device)
             # Quantize each projection separately, matching the published checkpoint layout and
-            # the adapter's default block sizes (gate/up 64, down 32).
+            # the adapter's default block sizes (gate/up/down 64).
             for layer in ref.model.layers:
                 for experts, block in ((layer.mlp.experts.gate_up_proj, 64),
-                                       (layer.mlp.experts.down_proj, 32)):
+                                       (layer.mlp.experts.down_proj, 64)):
                     for expert in experts:
                         for projection in expert.split(128):
                             q, state = codec.bnb.quantize_nf4(projection.contiguous(), blocksize=block)

@@ -36,8 +36,7 @@ def parse_args():
                         help="NF4 packs slot-bank experts (OLMoE and PhiMoE)")
     parser.add_argument("--expert-cache-blocksizes", default=None,
                         help="NF4 block sizes: one integer for gate/up/down, or GATE,UP,DOWN "
-                             "(default 64,64,32; lower values trade bytes and transfer time for "
-                             "quality)")
+                             "(default is family-specific: 64,64,32 on OLMoE; 64,64,64 on PhiMoE)")
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--max-new-tokens", type=int, default=8)
     parser.add_argument("--max-seq-len", type=int, default=128)
