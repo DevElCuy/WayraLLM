@@ -16,13 +16,11 @@ from pathlib import Path
 import torch
 from safetensors.torch import save_file
 
-_AIRLLM_DIR = Path(__file__).resolve().parents[1] / 'airllm'
+_PKG_ROOT = Path(__file__).resolve().parents[1]
+if str(_PKG_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PKG_ROOT))
 
-if 'airllm' not in sys.modules:
-    _pkg = types.ModuleType('airllm')
-    _pkg.__path__ = [str(_AIRLLM_DIR)]
-    sys.modules['airllm'] = _pkg
-
+import airllm
 from airllm.utils import load_layer
 
 
