@@ -77,3 +77,20 @@ def test_batched_cpu_attention_preserves_cached_mask_and_output(synthetic_block)
     assert ka[0] == kb[0] == 4
     for x, y in zip((a, *ka[1:], seen[0]), (b, *kb[1:], seen[1])):
         torch.testing.assert_close(x, y, rtol=1e-5, atol=1e-5)
+
+
+def test_swa_ring_cache_clamping_at_window_boundary(synthetic_block):
+    reader, project = synthetic_block
+    h = torch.ones(1, 6656)
+    # Simulate a cache of 2048 prior tokens on sliding layer (layer 0)
+    fake_k = torch.zeros(2048, 2, 128)
+    fake_v = torch.zeros(2048, 2, 128)
+    cache_2048 = (2048, fake_k, fake_v)
+
+    out, (next_pos, next_k, next_v) = reader.block_step(h, 0, project=project, cache=cache_2048)
+    assert next_pos == 2049
+    # SWA layer clamps cache at window size 2048
+    assert next_k.shape == (2048, 2, 128)
+    assert next_v.shape == (2048, 2, 128)
+    assert torch.isfinite(out).all()
+

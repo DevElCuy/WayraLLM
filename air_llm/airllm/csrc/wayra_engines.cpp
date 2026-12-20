@@ -257,8 +257,9 @@ extern "C" int wayra_muse_cpu_block(void * handle, void * const * packed, const 
                                     const float * hidden, int n, int start, bool sliding,
                                     const float * past_k, const float * past_v,
                                     float * output, float * cache_k, float * cache_v) {
-    if (!handle || n < 1 || n > 32 || start < 0 || start > 64-n
-        || (start && (!past_k || !past_v))) return 1;
+    const int past_len = (sliding && start > 2048) ? 2048 : start;
+    if (!handle || n < 1 || n > 32 || start < 0
+        || (past_len > 0 && (!past_k || !past_v))) return 1;
     auto backend = static_cast<ggml_backend_t>(handle);
     muse::Resources r;
     constexpr size_t graph_cap = 128;
@@ -296,13 +297,14 @@ extern "C" int wayra_muse_cpu_block(void * handle, void * const * packed, const 
         q = rope(q);
         k = rope(k);
     }
-    if (start) {
-        pk = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, muse::head, muse::kvheads, start);
-        pv = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, muse::head, muse::kvheads, start);
+    if (past_len > 0) {
+        pk = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, muse::head, muse::kvheads, past_len);
+        pv = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, muse::head, muse::kvheads, past_len);
         k = ggml_concat(ctx, pk, k, 2);
         v = ggml_concat(ctx, pv, v, 2);
     }
-    auto mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, start+n, n);
+    const int total_seq = past_len + n;
+    auto mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, total_seq, n);
     auto permute = [&](ggml_tensor * a) { return ggml_permute(ctx, a, 0, 2, 1, 3); };
     auto scores = ggml_mul_mat(ctx, permute(k), permute(q));
     auto prob = ggml_soft_max_ext(ctx, scores, mask, 1.0f/std::sqrt(float(muse::head)), 0.0f);
@@ -317,27 +319,43 @@ extern "C" int wayra_muse_cpu_block(void * handle, void * const * packed, const 
     ggml_build_forward_expand(graph, y);
     auto buft = ggml_backend_get_default_buffer_type(backend);
     const size_t scratch = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, buft);
-    if (!scratch || scratch > (64u << 20)) return 4;
+    if (!scratch || scratch > (256u << 20)) return 4;
     r.scratch = ggml_backend_alloc_ctx_tensors(ctx, backend);
     if (!r.scratch) return 4;
-    std::array<int32_t, 32> positions{};
-    std::array<float, 64*32> mask_value{};
+    std::vector<int32_t> positions(n);
+    std::vector<float> mask_value(n * total_seq);
     for (int row = 0; row < n; ++row) {
         positions[row] = start + row;
-        for (int col = 0; col < start+n; ++col)
-            mask_value[row*(start+n)+col] = col <= start+row ? 0.f : -std::numeric_limits<float>::infinity();
+        int64_t q_pos = start + row;
+        for (int col = 0; col < total_seq; ++col) {
+            int64_t k_pos = (start + n - total_seq) + col;
+            int64_t dist = q_pos - k_pos;
+            bool allowed = (dist >= 0);
+            if (sliding) {
+                allowed = allowed && (dist < 2048);
+            }
+            mask_value[row * total_seq + col] = allowed ? 0.f : -std::numeric_limits<float>::infinity();
+        }
     }
     ggml_backend_tensor_set(h, hidden, 0, ggml_nbytes(h));
     ggml_backend_tensor_set(mask, mask_value.data(), 0, ggml_nbytes(mask));
     if (pos) ggml_backend_tensor_set(pos, positions.data(), 0, ggml_nbytes(pos));
-    if (start) {
+    if (past_len > 0) {
         ggml_backend_tensor_set(pk, past_k, 0, ggml_nbytes(pk));
         ggml_backend_tensor_set(pv, past_v, 0, ggml_nbytes(pv));
     }
     if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) return 5;
     ggml_backend_tensor_get(y, output, 0, ggml_nbytes(y));
-    ggml_backend_tensor_get(k, cache_k, 0, ggml_nbytes(k));
-    ggml_backend_tensor_get(v, cache_v, 0, ggml_nbytes(v));
+    if (sliding && total_seq > 2048) {
+        const size_t token_bytes = muse::head * muse::kvheads * sizeof(float);
+        const size_t offset_bytes = (total_seq - 2048) * token_bytes;
+        const size_t copy_bytes = 2048 * token_bytes;
+        ggml_backend_tensor_get(k, cache_k, offset_bytes, copy_bytes);
+        ggml_backend_tensor_get(v, cache_v, offset_bytes, copy_bytes);
+    } else {
+        ggml_backend_tensor_get(k, cache_k, 0, ggml_nbytes(k));
+        ggml_backend_tensor_get(v, cache_v, 0, ggml_nbytes(v));
+    }
     return 0;
 }
 // ============================================================================
