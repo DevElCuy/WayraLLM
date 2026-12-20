@@ -12,7 +12,9 @@ class MuseGGUFGeneration:
     A session is not reentrant: consume one generation iterator before starting another.
     """
 
-    def __init__(self, reader, project, *, cpu_prefix=50, device='cuda:0', native_cpu_block=None):
+    max_positions: int = 64
+
+    def __init__(self, reader, project, *, cpu_prefix=50, device='cuda:0', native_cpu_block=None, max_positions=64):
         if not 0 <= cpu_prefix <= 52:
             raise ValueError('invalid CPU prefix')
         spec = {
@@ -44,6 +46,7 @@ class MuseGGUFGeneration:
         else:
             self._native_fn = None
         self.device = torch.device(device)
+        self.max_positions = max_positions
         self.reset()
 
     def reset(self):
@@ -54,9 +57,9 @@ class MuseGGUFGeneration:
     def step(self, tokens):
         """Prefill or append tokens and return the last-token logits."""
         ids = tuple(as_index(t) for t in tokens)
-        if (not 1 <= len(ids) <= 32 or self.position + len(ids) > 64
+        if (not 1 <= len(ids) <= 32 or self.position + len(ids) > self.max_positions
                 or any(t < 0 or t >= 202048 for t in ids)):
-            raise ValueError('expected 1–32 valid token IDs and at most 64 total positions')
+            raise ValueError(f'expected 1–32 valid token IDs and at most {self.max_positions} total positions')
         device = torch.device('cpu') if self.cpu_prefix else self.device
         h = torch.cat([self.reader.weight('token_embd.weight', device, slice(i, i+1)) for i in ids])
         h = F.rms_norm(h, (6656,), eps=1e-5)
@@ -84,8 +87,8 @@ class MuseGGUFGeneration:
         """Yield greedy tokens; optionally stop on a caller-supplied EOS token ID."""
         ids = tuple(tokens)
         count = as_index(max_new_tokens)
-        if count < 1 or len(ids) + count - 1 > 64:
-            raise ValueError('generation would exceed the 64-position budget')
+        if count < 1 or len(ids) + count - 1 > self.max_positions:
+            raise ValueError(f'generation would exceed the {self.max_positions}-position budget')
         self.reset()
         eos_ids = frozenset(eos_ids)
         for _ in range(count):
