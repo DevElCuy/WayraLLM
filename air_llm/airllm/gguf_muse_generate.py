@@ -33,6 +33,16 @@ class MuseGGUFGeneration:
         self.project = project
         self.cpu_prefix = cpu_prefix
         self.native_cpu_block = native_cpu_block
+        if self.native_cpu_block is None:
+            # Check if C++ native engine is available
+            try:
+                from .native_pipeline import get_native_lib
+                lib = get_native_lib()
+                self._native_fn = lib.wayra_muse_cpu_block
+            except Exception:
+                self._native_fn = None
+        else:
+            self._native_fn = None
         self.device = torch.device(device)
         self.reset()
 
