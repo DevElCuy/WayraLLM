@@ -11,6 +11,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "gguf.h"
+#include "llama.h"
 
 #include <algorithm>
 #include <atomic>
@@ -148,8 +149,8 @@ struct Bank {
 struct Pair { int t, e; float w; };
 
 struct Stats {
-    double cpu_moe = 0, gpu_wait = 0, trunk = 0, mtp = 0;
-    int64_t steps = 0, drafted = 0, accepted = 0, pairs = 0, hot = 0;
+    double cpu_moe = 0, gpu_wait = 0, trunk = 0, mtp = 0, hot_upload = 0;
+    int64_t steps = 0, drafted = 0, accepted = 0, pairs = 0, hot = 0, hot_swaps = 0;
 };
 
 // ---------------------------------------------------------------- engine
@@ -186,6 +187,12 @@ struct Engine {
     // hot bank
     ggml_tensor * hg[NTRUNK + 1]{}, * hu[NTRUNK + 1]{}, * hd[NTRUNK + 1]{};
     int16_t hot_slot[NTRUNK + 1][NEXP];
+    std::vector<int> slot_exp[NTRUNK + 1];
+    float hot_prior[NTRUNK + 1][NEXP]{};
+    float hot_score[NTRUNK + 1][NEXP]{};
+    bool hot_seeded_from_prior = false;
+    int adapt_interval = 0, adapt_max_swaps = 24;
+    float adapt_decay = 0.82f, adapt_min_gain = 1.5f;
     int64_t n_hot = 0, hot_bytes = 0;
     int64_t counts[NTRUNK + 1][NEXP]{};
 
@@ -350,20 +357,74 @@ struct Engine {
     }
     int64_t pad_kv(int64_t n) const { return std::min<int64_t>((n + 255) / 256 * 256, CTX_LIMIT); }
 
+    void put_hot_slot(int l, int slot_idx, int e, bool async_copy) {
+        auto put = [&](ggml_tensor * t, const Bank::W & b, int64_t rows) {
+            const size_t nbytes = size_t(rows) * b.row;
+            const void * src = b.p + size_t(e) * nbytes;
+            const size_t dst_off = size_t(slot_idx) * nbytes;
+            if (async_copy) ggml_backend_tensor_set_async(gpu, t, src, dst_off, nbytes);
+            else            ggml_backend_tensor_set(t, src, dst_off, nbytes);
+        };
+        const int old_e = slot_exp[l][slot_idx];
+        if (old_e >= 0) hot_slot[l][old_e] = -1;
+        put(hg[l], bank[l].gate, NFF);
+        put(hu[l], bank[l].up,   NFF);
+        put(hd[l], bank[l].down, N);
+        slot_exp[l][slot_idx] = e;
+        hot_slot[l][e] = int16_t(slot_idx);
+    }
+
     void load_hot(int64_t budget, const int64_t * cnt) {
         std::fill(&hot_slot[0][0], &hot_slot[0][0] + (NTRUNK + 1) * NEXP, int16_t(-1));
-        if (budget <= 0 || !cnt) return;
-        struct C { double v; int l, e; };
-        std::vector<C> c;
-        for (int l = 0; l <= NTRUNK; ++l) for (int e = 0; e < NEXP; ++e)
-            if (cnt[l * NEXP + e] > 0) c.push_back({double(cnt[l * NEXP + e]) / bank[l].expert_bytes, l, e});
-        std::sort(c.begin(), c.end(), [](const C & a, const C & b) { return a.v > b.v; });
+        std::fill(&hot_prior[0][0], &hot_prior[0][0] + (NTRUNK + 1) * NEXP, 0.0f);
+        std::fill(&hot_score[0][0], &hot_score[0][0] + (NTRUNK + 1) * NEXP, 0.0f);
+        if (budget <= 0) return;
         std::vector<int> pick[NTRUNK + 1];
-        int64_t used = 0;
-        for (auto & x : c) {
-            if (used + int64_t(bank[x.l].expert_bytes) > budget) continue;
-            used += bank[x.l].expert_bytes;
-            pick[x.l].push_back(x.e);
+        if (cnt) {
+            hot_seeded_from_prior = true;
+            struct C { double v; int l, e; };
+            std::vector<C> c;
+            for (int l = 0; l <= NTRUNK; ++l) {
+                double lsum = 0.0;
+                for (int e = 0; e < NEXP; ++e) {
+                    if (cnt[l * NEXP + e] > 0) {
+                        c.push_back({double(cnt[l * NEXP + e]) / bank[l].expert_bytes, l, e});
+                        lsum += double(cnt[l * NEXP + e]);
+                    }
+                }
+                if (lsum > 0.0) {
+                    for (int e = 0; e < NEXP; ++e) {
+                        if (cnt[l * NEXP + e] > 0) {
+                            hot_prior[l][e] = float(double(cnt[l * NEXP + e]) / lsum * (NUSE * 96.0));
+                        }
+                    }
+                }
+            }
+            std::sort(c.begin(), c.end(), [](const C & a, const C & b) { return a.v > b.v; });
+            int64_t used = 0;
+            for (auto & x : c) {
+                if (used + int64_t(bank[x.l].expert_bytes) > budget) continue;
+                used += bank[x.l].expert_bytes;
+                pick[x.l].push_back(x.e);
+            }
+        } else {
+            hot_seeded_from_prior = false;
+            int64_t one_round = 0;
+            for (int l = 0; l <= NTRUNK; ++l) one_round += int64_t(bank[l].expert_bytes);
+            const int64_t base_slots = one_round > 0 ? std::min<int64_t>(NEXP, budget / one_round) : 0;
+            int64_t used = 0;
+            std::vector<int> counts_per_layer(NTRUNK + 1, int(base_slots));
+            for (int l = 0; l <= NTRUNK; ++l) used += base_slots * int64_t(bank[l].expert_bytes);
+            for (int l = 0; l <= NTRUNK; ++l) {
+                if (counts_per_layer[l] < NEXP && used + int64_t(bank[l].expert_bytes) <= budget) {
+                    ++counts_per_layer[l];
+                    used += int64_t(bank[l].expert_bytes);
+                }
+                if (counts_per_layer[l] >= NUSE) {
+                    pick[l].resize(counts_per_layer[l]);
+                    for (int i = 0; i < counts_per_layer[l]; ++i) pick[l][i] = i;
+                }
+            }
         }
         hctx = ggml_init({ggml_tensor_overhead() * 3 * (NTRUNK + 1) + 1024, nullptr, true});
         for (int l = 0; l <= NTRUNK; ++l) {
@@ -377,15 +438,69 @@ struct Engine {
         hbuf = ggml_backend_alloc_ctx_tensors(hctx, gpu);
         if (!hbuf) fail("not enough VRAM for the hot expert bank");
         ggml_backend_buffer_set_usage(hbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        for (int l = 0; l <= NTRUNK; ++l) for (size_t i = 0; i < pick[l].size(); ++i) {
-            const int e = pick[l][i];
-            auto put = [&](ggml_tensor * t, const Bank::W & b, int64_t rows) {
-                ggml_backend_tensor_set(t, b.p + e * rows * b.row, i * rows * b.row, rows * b.row);
-            };
-            put(hg[l], bank[l].gate, NFF); put(hu[l], bank[l].up, NFF); put(hd[l], bank[l].down, N);
-            hot_slot[l][e] = i;
-            ++n_hot; hot_bytes += bank[l].expert_bytes;
+        for (int l = 0; l <= NTRUNK; ++l) {
+            slot_exp[l].assign(pick[l].size(), -1);
+            for (size_t i = 0; i < pick[l].size(); ++i) {
+                put_hot_slot(l, int(i), pick[l][i], false);
+                ++n_hot; hot_bytes += bank[l].expert_bytes;
+            }
         }
+        std::copy(&hot_prior[0][0], &hot_prior[0][0] + (NTRUNK + 1) * NEXP, &hot_score[0][0]);
+    }
+
+    int refresh_hot(int max_swaps, float decay, float min_gain) {
+        if (!hbuf) return 0;
+        struct Swap { double gain; int l, slot, new_e; };
+        std::vector<Swap> cands;
+        if (max_swaps > 0) {
+            for (int l = 0; l <= NTRUNK; ++l) {
+                const int n_slots = int(slot_exp[l].size());
+                if (!hg[l] || n_slots < NUSE) continue;
+                std::vector<std::pair<float, int>> res;
+                res.reserve(n_slots);
+                for (int s = 0; s < n_slots; ++s) {
+                    const int e = slot_exp[l][s];
+                    res.emplace_back(e >= 0 ? hot_score[l][e] : -1.0f, s);
+                }
+                std::sort(res.begin(), res.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+
+                std::vector<std::pair<float, int>> nonres;
+                nonres.reserve(NEXP - n_slots);
+                for (int e = 0; e < NEXP; ++e) {
+                    if (hot_slot[l][e] < 0 && hot_score[l][e] > 0.0f) {
+                        nonres.emplace_back(hot_score[l][e], e);
+                    }
+                }
+                std::sort(nonres.begin(), nonres.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+
+                const int lim = int(std::min(res.size(), nonres.size()));
+                for (int j = 0; j < lim; ++j) {
+                    const float diff = nonres[j].first - res[j].first;
+                    if (diff < min_gain) break;
+                    cands.push_back({double(diff) / double(bank[l].expert_bytes), l, res[j].second, nonres[j].second});
+                }
+            }
+        }
+        int swapped = 0;
+        if (!cands.empty() && max_swaps > 0) {
+            swapped = std::min<int>(max_swaps, int(cands.size()));
+            std::partial_sort(cands.begin(), cands.begin() + swapped, cands.end(),
+                              [](const Swap & a, const Swap & b) { return a.gain > b.gain; });
+            auto t0 = clk::now();
+            ggml_backend_synchronize(gpu);
+            for (int i = 0; i < swapped; ++i) {
+                put_hot_slot(cands[i].l, cands[i].slot, cands[i].new_e, true);
+            }
+            ggml_backend_synchronize(gpu);
+            st.hot_upload += since(t0);
+            st.hot_swaps += swapped;
+        }
+        if (decay >= 0.0f && decay < 1.0f) {
+            for (int l = 0; l <= NTRUNK; ++l) {
+                for (int e = 0; e < NEXP; ++e) hot_score[l][e] *= decay;
+            }
+        }
+        return swapped;
     }
 
     void reset() {
@@ -677,7 +792,7 @@ struct Engine {
             if (!std::isfinite(sum)) fail("nonfinite router output in layer " + std::to_string(l));
             for (int k = 0; k < NUSE; ++k) {
                 const int hs = hot_slot[l][id[k]];
-                ++counts[l][id[k]]; ++st.pairs; st.hot += hs >= 0;
+                ++counts[l][id[k]]; hot_score[l][id[k]] += 1.0f; ++st.pairs; st.hot += hs >= 0;
                 h_hotid[t * NUSE + k] = std::max(hs, 0);
                 h_hotw[t * NUSE + k] = hs >= 0 ? wt[k] / sum : 0.0f;
                 if (hs < 0) miss.push_back({t, id[k], wt[k] / sum});
@@ -783,11 +898,19 @@ struct Engine {
             it = (std::get<0>(it->first) % 64) > SNAP ? plans.erase(it) : std::next(it);
     }
 
+    using TokenCb = int (*)(int32_t tok, void * arg);
+
     int generate(const int32_t * prompt, int n, int max_new, int n_draft, const int32_t * eos, int n_eos,
-                 int32_t * out, double * t_prefill, double * t_decode) {
+                 int32_t * out, double * t_prefill, double * t_decode, TokenCb cb = nullptr, void * cb_arg = nullptr) {
         if (n < 1 || max_new < 1 || n_draft < 0 || n_draft >= SNAP) fail("bad generation arguments");
         if (n + max_new + n_draft > n_ctx) fail("generation would exceed the context");
         reset(); st = Stats{};
+        if (adapt_interval > 0 && hbuf) {
+            std::copy(&hot_prior[0][0], &hot_prior[0][0] + (NTRUNK + 1) * NEXP, &hot_score[0][0]);
+            for (int l = 0; l <= NTRUNK; ++l) {
+                for (int e : slot_exp[l]) if (e >= 0) hot_score[l][e] = std::max(hot_score[l][e], 0.5f);
+            }
+        }
         auto is_eos = [&](int32_t t) { return std::find(eos, eos + n_eos, t) != eos + n_eos; };
         auto t0 = clk::now();
         int32_t next = -1, draft = -1;
@@ -803,14 +926,29 @@ struct Engine {
                 prune();
             }
         }
+        if (adapt_interval > 0 && hbuf && !hot_seeded_from_prior) {
+            refresh_hot(std::max(adapt_max_swaps * 4, 96), adapt_decay, 0.9f);
+        }
         *t_prefill = since(t0);
         int made = 0;
         out[made++] = next;
         t0 = clk::now();
         st = Stats{};
+        if (cb && cb(next, cb_arg) != 0) {
+            *t_decode = since(t0);
+            return made;
+        }
         while (made < max_new && !is_eos(out[made - 1])) {
+            if (adapt_interval > 0 && hbuf && st.steps > 0 && (st.steps % adapt_interval == 0)) {
+                refresh_hot(adapt_max_swaps, adapt_decay, adapt_min_gain);
+            }
             ++st.steps;
-            if (!n_draft) { decode(&out[made - 1], 1, 1, &next); out[made++] = next; continue; }
+            if (!n_draft) {
+                decode(&out[made - 1], 1, 1, &next);
+                out[made++] = next;
+                if (cb && cb(next, cb_arg) != 0) break;
+                continue;
+            }
             const int p0 = hist.size();
             int32_t b[SNAP] = {out[made - 1], draft}, y[SNAP];
             for (int d = 1; d < n_draft; ++d) b[d + 1] = mtp(2, &b[d], 1, p0 + 1 + d - 1 + 0, true);
@@ -820,12 +958,45 @@ struct Engine {
             st.drafted += n_draft; st.accepted += m;
             rollback(n_draft - m);
             bool stop = false;
-            for (int i = 0; i <= m && !stop; ++i) { out[made++] = y[i]; stop = made >= max_new || is_eos(y[i]); }
+            for (int i = 0; i <= m && !stop; ++i) {
+                out[made++] = y[i];
+                const bool aborted = cb && cb(y[i], cb_arg) != 0;
+                stop = aborted || made >= max_new || is_eos(y[i]);
+            }
             if (stop) break;
             draft = mtp(1, y, m + 1, p0 + 1, true);
         }
         *t_decode = since(t0);
         return made;
+    }
+};
+
+struct VocabOnly {
+    llama_model * model = nullptr;
+    const llama_vocab * vocab = nullptr;
+
+    explicit VocabOnly(const char * path) {
+        static std::once_flag log_once;
+        std::call_once(log_once, [] {
+            llama_log_set([](enum ggml_log_level level, const char * text, void *) {
+                if (level == GGML_LOG_LEVEL_ERROR) std::fputs(text, stderr);
+            }, nullptr);
+        });
+        auto mp = llama_model_default_params();
+        mp.vocab_only = true;
+        mp.n_gpu_layers = 0;
+        const char * paths[1] = {path};
+        model = llama_model_load_from_splits(paths, 1, mp);
+        if (!model) model = llama_model_load_from_file(path, mp);
+        if (!model) fail(std::string("cannot load vocab from ") + path);
+        vocab = llama_model_get_vocab(model);
+        if (!vocab) {
+            llama_model_free(model);
+            fail("missing vocab in GGUF");
+        }
+    }
+    ~VocabOnly() {
+        if (model) llama_model_free(model);
     }
 };
 
@@ -849,19 +1020,76 @@ int wq4_decode(void * h, const int32_t * tok, int n, int rows, int32_t * ids, fl
         return 0;)
 }
 int wq4_rollback(void * h, int n) { GUARD(1, static_cast<wq4::Engine *>(h)->rollback(n); return 0;) }
-int wq4_generate(void * h, const int32_t * prompt, int n, int max_new, int n_draft, const int32_t * eos, int n_eos,
-                 int32_t * out, double * stats) {
+int wq4_generate_cb(void * h, const int32_t * prompt, int n, int max_new, int n_draft, const int32_t * eos, int n_eos,
+                    int32_t * out, double * stats, wq4::Engine::TokenCb cb, void * cb_arg) {
     GUARD(-1,
         auto * e = static_cast<wq4::Engine *>(h);
-        const int made = e->generate(prompt, n, max_new, n_draft, eos, n_eos, out, &stats[0], &stats[1]);
+        const int made = e->generate(prompt, n, max_new, n_draft, eos, n_eos, out, &stats[0], &stats[1], cb, cb_arg);
         const auto & s = e->st;
         const double v[] = {double(s.steps), double(s.drafted), double(s.accepted), s.trunk, s.mtp, s.cpu_moe, s.gpu_wait,
-                            double(s.pairs), double(s.hot), double(e->n_hot), double(e->hot_bytes)};
+                            double(s.pairs), double(s.hot), double(e->n_hot), double(e->hot_bytes),
+                            double(s.hot_swaps), s.hot_upload};
         std::copy(std::begin(v), std::end(v), stats + 2);
         return made;)
+}
+int wq4_generate(void * h, const int32_t * prompt, int n, int max_new, int n_draft, const int32_t * eos, int n_eos,
+                 int32_t * out, double * stats) {
+    return wq4_generate_cb(h, prompt, n, max_new, n_draft, eos, n_eos, out, stats, nullptr, nullptr);
+}
+int wq4_set_hot_adapt(void * h, int interval, int max_swaps, float decay, float min_gain) {
+    GUARD(1,
+        if (interval < 0 || max_swaps < 0 || !(decay >= 0.0f && decay <= 1.0f) || min_gain < 0.0f) {
+            wq4::fail("invalid hot adaptation parameters");
+        }
+        auto * e = static_cast<wq4::Engine *>(h);
+        e->adapt_interval = interval;
+        e->adapt_max_swaps = max_swaps;
+        e->adapt_decay = decay;
+        e->adapt_min_gain = min_gain;
+        return 0;)
+}
+int wq4_refresh_hot(void * h, int max_swaps, float decay, float min_gain) {
+    GUARD(-1, return static_cast<wq4::Engine *>(h)->refresh_hot(max_swaps, decay, min_gain);)
 }
 void wq4_counts(void * h, int64_t * out) {
     auto * e = static_cast<wq4::Engine *>(h);
     std::copy(&e->counts[0][0], &e->counts[0][0] + (wq4::NTRUNK + 1) * wq4::NEXP, out);
+}
+
+void * wq4_vocab_open(const char * path) {
+    GUARD(nullptr, return new wq4::VocabOnly(path);)
+}
+void wq4_vocab_close(void * v) {
+    delete static_cast<wq4::VocabOnly *>(v);
+}
+int wq4_vocab_tokenize(void * v, const char * text, int text_len, int add_special, int parse_special,
+                       int32_t * out, int cap) {
+    if (!v || (!text && text_len > 0) || cap < 0) {
+        g_err = "wayra_qwen4: invalid tokenize arguments";
+        return INT32_MIN;
+    }
+    auto * vo = static_cast<wq4::VocabOnly *>(v);
+    return llama_tokenize(vo->vocab, text ? text : "", text_len, out, cap, add_special != 0, parse_special != 0);
+}
+int wq4_vocab_token_to_piece(void * v, int32_t token, int special, char * buf, int cap) {
+    if (!v || cap < 0) {
+        g_err = "wayra_qwen4: invalid token_to_piece arguments";
+        return INT32_MIN;
+    }
+    auto * vo = static_cast<wq4::VocabOnly *>(v);
+    return llama_token_to_piece(vo->vocab, token, buf, cap, 0, special != 0);
+}
+int wq4_vocab_eog_ids(void * v, int32_t * out, int cap) {
+    if (!v || cap < 0) return -1;
+    auto * vo = static_cast<wq4::VocabOnly *>(v);
+    const int32_t n_tok = llama_vocab_n_tokens(vo->vocab);
+    int found = 0;
+    for (int32_t id = 0; id < n_tok; ++id) {
+        if (llama_vocab_is_eog(vo->vocab, id)) {
+            if (out && found < cap) out[found] = id;
+            ++found;
+        }
+    }
+    return found;
 }
 }
