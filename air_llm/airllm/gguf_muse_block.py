@@ -13,8 +13,9 @@ class MuseGGUFBlockReader:
         from gguf import GGUFReader, dequantize
 
         reader = GGUFReader(path)
-        if reader.get_field('general.architecture').contents() != 'muse-glimmer':
-            raise ValueError('expected a muse-glimmer GGUF')
+        arch = reader.get_field('general.architecture').contents()
+        if arch not in ('muse-glimmer', 'dflash'):
+            raise ValueError(f'expected a muse-glimmer or dflash GGUF, got {arch}')
         self.reader = reader
         self.tensors = {t.name: t for t in reader.tensors}
         self.dequantize = dequantize
@@ -22,7 +23,7 @@ class MuseGGUFBlockReader:
 
     def weight(self, name, device, rows=None):
         t = self.tensors[name]
-        if t.tensor_type.name not in ('F32', 'Q4_K'):
+        if t.tensor_type.name not in ('F32', 'Q4_K', 'Q6_K'):
             raise ValueError(f'{name}: unsupported tensor type {t.tensor_type.name}')
         expected = tuple(int(n) for n in reversed(t.shape))
         data = t.data
