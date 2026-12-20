@@ -1,0 +1,818 @@
+// WayraLLM native engine for Muse Glimmer 1.5 30B (GGUF arch "muse-glimmer") with its DFlash-2 drafter.
+//
+// The first `n_cpu` layers run on the CPU straight from the mapped file; the rest, the output head and the drafter run
+// on the GPU. Several tokens are verified per pass, so the CPU kernel unpacks each weight block once for up to four
+// tokens. KV caches are rings indexed by position: a rejected token is masked by position and overwritten later, which
+// makes rollback free.
+//
+// Prompt batches take another path: the GPU also evaluates the CPU layers, with their weights copied into a small
+// staging area one part of a layer at a time.
+//
+// Limits: one sequence, text only, batches of at most 128 tokens.
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "gguf.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <fcntl.h>
+#include <immintrin.h>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <tuple>
+#include <unistd.h>
+#include <vector>
+
+namespace wmg {
+
+constexpr int64_t N = 6656, NFF = 19968, HEAD = 128, NHEAD = 32, NKV = 2, VOCAB = 202048, NLAYER = 52;
+constexpr int64_t WINDOW = 2048, TMAX = 128, RING = WINDOW + TMAX;
+constexpr int64_t DLAYER = 5, DKV = 8, NTAP = 5, GROUP = 16, NGROUP = N / GROUP, RANK = 256, TOPK = 16, DMAX = 16;
+constexpr int     STREAM_MIN = 24;      // below this many tokens the CPU is faster than copying its layers to the GPU
+constexpr int     TAPS[NTAP] = {2, 14, 26, 38, 50};
+constexpr int32_t MASK_TOKEN = 201818;
+constexpr float   EPS = 1e-5f, POST_EPS = 1e-8f, ROPE = 500000.0f, LOGIT_SCALE = 0.1961161345243454f, SOFTCAP = 20.0f;
+
+using clk = std::chrono::steady_clock;
+static double since(clk::time_point t) { return std::chrono::duration<double>(clk::now() - t).count(); }
+[[noreturn]] static void fail(const std::string & m) { throw std::runtime_error("wayra_muse: " + m); }
+static bool sliding(int l) { return l % 4 != 3; }
+
+// ---------------------------------------------------------------- files
+struct File {
+    gguf_context * g = nullptr;
+    ggml_context * meta = nullptr;
+    uint8_t * base = nullptr;
+    size_t size = 0;
+
+    explicit File(const char * path) {
+        gguf_init_params p{true, &meta};
+        g = gguf_init_from_file(path, p);
+        if (!g) fail(std::string("cannot read ") + path);
+        const int fd = open(path, O_RDONLY);
+        struct stat st{};
+        if (fd < 0 || fstat(fd, &st)) fail(std::string("cannot open ") + path);
+        size = st.st_size;
+        void * m = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+        close(fd);
+        if (m == MAP_FAILED) fail("mmap failed");
+        base = static_cast<uint8_t *>(m);
+    }
+    ~File() {
+        if (base) munmap(base, size);
+        if (g) gguf_free(g);
+        if (meta) ggml_free(meta);
+    }
+    ggml_tensor * info(const std::string & n) const {
+        auto * t = ggml_get_tensor(meta, n.c_str());
+        if (!t) fail("missing tensor " + n);
+        return t;
+    }
+    uint8_t * data(const std::string & n) const {
+        const int64_t id = gguf_find_tensor(g, n.c_str());
+        if (id < 0) fail("missing tensor " + n);
+        const size_t off = gguf_get_data_offset(g) + gguf_get_tensor_offset(g, id);
+        if (off + gguf_get_tensor_size(g, id) > size) fail("truncated tensor " + n);
+        return base + off;
+    }
+    void expect(const std::string & k, double want) const {
+        const int64_t id = gguf_find_key(g, k.c_str());
+        double v = NAN;
+        if (id >= 0) switch (gguf_get_kv_type(g, id)) {
+            case GGUF_TYPE_UINT32:  v = gguf_get_val_u32(g, id); break;
+            case GGUF_TYPE_INT32:   v = gguf_get_val_i32(g, id); break;
+            case GGUF_TYPE_FLOAT32: v = gguf_get_val_f32(g, id); break;
+            default: break;
+        }
+        if (!(std::fabs(v - want) <= 1e-6 * std::fabs(want))) fail("unsupported value for " + k);
+    }
+    void expect_arch(const char * want) const {
+        const int64_t id = gguf_find_key(g, "general.architecture");
+        if (id < 0 || std::string(gguf_get_val_str(g, id)) != want) fail(std::string("expected a GGUF of type ") + want);
+    }
+};
+
+// ---------------------------------------------------------------- Q4_K x Q8_K for several right-hand sides
+struct BlockQ4K { uint16_t d, dmin; uint8_t scales[12]; uint8_t qs[128]; };
+struct BlockQ8K { float d; int8_t qs[256]; int16_t bsums[16]; };
+static_assert(sizeof(BlockQ4K) == 144 && sizeof(BlockQ8K) == 292, "GGUF block layout");
+
+static inline float half(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h))); }
+static inline float hsum(__m256 x) {
+    __m128 r = _mm_add_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1));
+    r = _mm_add_ps(r, _mm_movehl_ps(r, r));
+    return _mm_cvtss_f32(_mm_add_ss(r, _mm_movehdup_ps(r)));
+}
+
+// same integer arithmetic as ggml's vec_dot; the nibbles and scales of a block are unpacked once for all R inputs
+template <int R> static void dot_q4k(int64_t nb, const BlockQ4K * x, const BlockQ8K * const * y, float * out) {
+    const __m256i low = _mm256_set1_epi8(0xF);
+    __m256 acc[R];
+    __m128 accm[R];
+    for (int r = 0; r < R; ++r) { acc[r] = _mm256_setzero_ps(); accm[r] = _mm_setzero_ps(); }
+    for (int64_t i = 0; i < nb; ++i) {
+        uint32_t u[4];
+        memcpy(u, x[i].scales, 12);
+        u[3] = ((u[2] >> 4) & 0x0f0f0f0f) | (((u[1] >> 6) & 0x03030303) << 4);
+        const uint32_t t = u[1] & 0x3f3f3f3f;
+        u[1] = (u[2] & 0x0f0f0f0f) | (((u[0] >> 6) & 0x03030303) << 4);
+        u[2] = t;
+        u[0] &= 0x3f3f3f3f;
+        const uint8_t * sc = reinterpret_cast<const uint8_t *>(u);
+        const __m128i mins = _mm_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(sc + 8)));
+        const float d = half(x[i].d), dmin = half(x[i].dmin);
+        __m256i sum[R];
+        for (int r = 0; r < R; ++r) sum[r] = _mm256_setzero_si256();
+        for (int j = 0; j < 4; ++j) {
+            const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[i].qs + 32 * j));
+            const __m256i ql = _mm256_and_si256(q, low), qh = _mm256_and_si256(_mm256_srli_epi16(q, 4), low);
+            const __m256i sl = _mm256_set1_epi16(sc[2 * j]), sh = _mm256_set1_epi16(sc[2 * j + 1]);
+            for (int r = 0; r < R; ++r) {
+                const __m256i * p = reinterpret_cast<const __m256i *>(y[r][i].qs + 64 * j);
+                const __m256i a = _mm256_madd_epi16(sl, _mm256_maddubs_epi16(ql, _mm256_loadu_si256(p)));
+                const __m256i b = _mm256_madd_epi16(sh, _mm256_maddubs_epi16(qh, _mm256_loadu_si256(p + 1)));
+                sum[r] = _mm256_add_epi32(sum[r], _mm256_add_epi32(a, b));
+            }
+        }
+        for (int r = 0; r < R; ++r) {
+            const __m256i bs = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(y[r][i].bsums));
+            const __m128i hs = _mm_hadd_epi16(_mm256_castsi256_si128(bs), _mm256_extracti128_si256(bs, 1));
+            accm[r] = _mm_fmadd_ps(_mm_set1_ps(-y[r][i].d * dmin), _mm_cvtepi32_ps(_mm_madd_epi16(mins, hs)), accm[r]);
+            acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(y[r][i].d * d), _mm256_cvtepi32_ps(sum[r]), acc[r]);
+        }
+    }
+    for (int r = 0; r < R; ++r) {
+        __m128 m = _mm_add_ps(accm[r], _mm_movehl_ps(accm[r], accm[r]));
+        m = _mm_add_ss(m, _mm_movehdup_ps(m));
+        out[r] = hsum(acc[r]) + _mm_cvtss_f32(m);
+    }
+}
+
+struct Mul {                           // one CPU matmul; rows are handed out in chunks
+    const uint8_t * w;
+    int64_t cols, rows;
+    std::atomic<int64_t> next{0};
+    std::atomic<int> done{0};
+    Mul(const uint8_t * w, int64_t cols, int64_t rows) : w(w), cols(cols), rows(rows) {}
+};
+
+static void op_quantize(ggml_tensor * dst, int ith, int nth, void *) {
+    static const auto q8k = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float;
+    const auto * x = dst->src[0];
+    for (int64_t t = ith; t < x->ne[1]; t += nth)
+        q8k(reinterpret_cast<const float *>(static_cast<const uint8_t *>(x->data) + t * x->nb[1]),
+            static_cast<uint8_t *>(dst->data) + t * dst->nb[1], x->ne[0]);
+}
+
+static void op_mul(ggml_tensor * dst, int, int nth, void * ud) {
+    auto & m = *static_cast<Mul *>(ud);
+    const auto * xq = dst->src[0];
+    const int64_t nt = dst->ne[1], nb = m.cols / 256, chunk = 32;
+    const size_t row = nb * sizeof(BlockQ4K);
+    const BlockQ8K * y[TMAX];
+    for (int64_t t = 0; t < nt; ++t) y[t] = reinterpret_cast<const BlockQ8K *>(static_cast<const uint8_t *>(xq->data) + t * xq->nb[1]);
+    for (int64_t r0; (r0 = m.next.fetch_add(chunk, std::memory_order_relaxed)) < m.rows;) {
+        for (int64_t r = r0; r < std::min(r0 + chunk, m.rows); ++r) {
+            const auto * x = reinterpret_cast<const BlockQ4K *>(m.w + r * row);
+            float v[4];
+            for (int64_t t = 0; t < nt; t += 4) {
+                const int k = std::min<int64_t>(4, nt - t);
+                switch (k) {
+                    case 1: dot_q4k<1>(nb, x, y + t, v); break;
+                    case 2: dot_q4k<2>(nb, x, y + t, v); break;
+                    case 3: dot_q4k<3>(nb, x, y + t, v); break;
+                    default: dot_q4k<4>(nb, x, y + t, v); break;
+                }
+                for (int i = 0; i < k; ++i) static_cast<float *>(dst->data)[(t + i) * m.rows + r] = v[i];
+            }
+        }
+    }
+    // ggml puts a barrier after every op, so the last thread out can rearm the counter for the next pass
+    if (m.done.fetch_add(1) == nth - 1) { m.done.store(0); m.next.store(0); }
+}
+
+// ---------------------------------------------------------------- engine
+struct Seg { ggml_context * ctx = nullptr; ggml_cgraph * g = nullptr; };
+struct Plan {
+    Seg cpu, gpu;
+    Seg attn[2], ffn[3], tap[NTAP];    // streamed layers: attention (global, sliding), FFN gate, up, down
+    std::deque<Mul> muls;
+    ~Plan() {
+        for (auto & s : {cpu, gpu}) if (s.ctx) ggml_free(s.ctx);
+        for (auto & s : attn) if (s.ctx) ggml_free(s.ctx);
+        for (auto & s : ffn) if (s.ctx) ggml_free(s.ctx);
+        for (auto & s : tap) if (s.ctx) ggml_free(s.ctx);
+    }
+};
+struct Stats { double cpu = 0, gpu = 0, draft = 0, stream = 0; int64_t passes = 0, tokens = 0, drafts = 0; };
+
+struct Side {                          // per-device inputs and KV
+    ggml_tensor * pos, * ring, * cell, * mask_ring, * mask_full;
+    ggml_tensor * k[NLAYER]{}, * v[NLAYER]{};
+};
+
+struct Engine {
+    std::unique_ptr<File> f, fd;
+    ggml_backend_t gpu = nullptr, cpu = nullptr;
+    ggml_threadpool * tp = nullptr;
+    ggml_context * wctx = nullptr, * cwctx = nullptr, * gctx = nullptr, * cctx = nullptr, * stctx = nullptr;
+    ggml_backend_buffer_t wbuf = nullptr, cwbuf = nullptr, gbuf = nullptr, cbuf = nullptr;
+    ggml_gallocr_t galloc = nullptr, calloc_ = nullptr;
+    size_t gsize = 0, csize = 0;
+    std::map<std::string, ggml_tensor *> w, cw, dw;
+    int n_cpu, n_ctx;
+    int64_t ring;                      // cells of the sliding caches
+    bool fast, has_draft;
+
+    Side G, H;                         // GPU, host
+    ggml_tensor * h_in, * h_out, * h_tap;                                  // host
+    ggml_tensor * g_in, * feat, * ids, * logits;                           // GPU
+    ggml_tensor * d_emb, * d_pos, * d_cell, * d_mask, * d_k[DLAYER]{}, * d_v[DLAYER]{}, * d_cand, * d_unary, * d_gate;
+
+    ggml_tensor * stage, * s_act, * s_k, * s_v;                            // streamed layers
+    std::map<std::string, ggml_tensor *> sw;                               // their weights, placed in `stage`
+
+    std::vector<int64_t> ring_pos, full_pos, dring_pos;                    // position held by each cell, -1 if empty
+    std::map<std::tuple<int, int, int, int64_t, int64_t>, std::unique_ptr<Plan>> plans;
+    int64_t n_past = 0, last = 0;
+    Stats st;
+
+    Engine(const char * model, const char * drafter, const char * plugins, int ctx, int threads, int cpu_layers, bool fast_)
+        : n_cpu(cpu_layers), n_ctx(ctx), fast(fast_), has_draft(drafter && *drafter) {
+        if (ctx < 1 || ctx > 131072) fail("context must be 1..131072");
+        if (cpu_layers < 1 || cpu_layers > NLAYER) fail("CPU layers must be 1..52");
+        if (threads < 1 || threads > 64) fail("bad thread count");
+        ring = std::min<int64_t>(pad(n_ctx + TMAX), RING);
+        ggml_backend_load_all_from_path(plugins);
+        ggml_cpu_init();
+        f = std::make_unique<File>(model);
+        check_model();
+        if (has_draft) { fd = std::make_unique<File>(drafter); check_drafter(); }
+        gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
+        if (!gpu) fail("no GPU backend");
+        cpu = ggml_backend_cpu_init();
+        auto tpp = ggml_threadpool_params_default(threads);
+        tp = ggml_threadpool_new(&tpp);
+        if (!cpu || !tp) fail("cannot start the CPU backend");
+        ggml_backend_cpu_set_n_threads(cpu, threads);
+        ggml_backend_cpu_set_threadpool(cpu, tp);
+        load_weights();
+        make_state();
+        galloc  = ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu));
+        calloc_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu));
+        reserve();
+        reset();
+    }
+    ~Engine() {
+        if (gpu) ggml_backend_synchronize(gpu);
+        plans.clear();
+        for (auto a : {galloc, calloc_}) if (a) ggml_gallocr_free(a);
+        for (auto b : {wbuf, cwbuf, gbuf, cbuf}) if (b) ggml_backend_buffer_free(b);
+        for (auto c : {wctx, cwctx, gctx, cctx, stctx}) if (c) ggml_free(c);
+        if (cpu) ggml_backend_free(cpu);
+        if (tp) ggml_threadpool_free(tp);
+        if (gpu) ggml_backend_free(gpu);
+    }
+
+    static int64_t pad(int64_t n) { return (n + 255) / 256 * 256; }
+
+    void check_model() {
+        f->expect_arch("muse-glimmer");
+        const std::pair<const char *, double> want[] = {
+            {"block_count", NLAYER}, {"embedding_length", N}, {"feed_forward_length", NFF}, {"attention.head_count", NHEAD},
+            {"attention.head_count_kv", NKV}, {"attention.key_length", HEAD}, {"attention.value_length", HEAD},
+            {"rope.dimension_count", HEAD}, {"rope.freq_base_swa", ROPE}, {"attention.sliding_window", WINDOW},
+            {"attention.layer_norm_rms_epsilon", EPS}, {"final_logit_softcapping", SOFTCAP}, {"logit_scale", LOGIT_SCALE}};
+        for (auto & [k, v] : want) f->expect(std::string("muse-glimmer.") + k, v);
+        const int64_t id = gguf_find_key(f->g, "muse-glimmer.attention.sliding_window_pattern");
+        if (id < 0 || gguf_get_arr_type(f->g, id) != GGUF_TYPE_BOOL || gguf_get_arr_n(f->g, id) != size_t(NLAYER)) fail("bad window pattern");
+        const auto * p = static_cast<const int8_t *>(gguf_get_arr_data(f->g, id));
+        for (int l = 0; l < NLAYER; ++l) if (bool(p[l]) != sliding(l)) fail("unsupported window pattern");
+        for (int l = 0; l < NLAYER; ++l) for (const char * n : {"attn_q", "attn_k", "attn_v", "attn_gate", "attn_output", "ffn_gate", "ffn_up", "ffn_down"})
+            if (f->info(name(l, n))->type != GGML_TYPE_Q4_K) fail("expected Q4_K layer weights");
+        auto * e = f->info("token_embd.weight");
+        if (e->ne[0] != N || e->ne[1] != VOCAB) fail("bad token embedding shape");
+    }
+    void check_drafter() {
+        fd->expect_arch("dflash");
+        const std::pair<const char *, double> want[] = {
+            {"block_count", DLAYER}, {"embedding_length", N}, {"feed_forward_length", NFF}, {"attention.head_count", NHEAD},
+            {"attention.head_count_kv", DKV}, {"attention.key_length", HEAD}, {"rope.freq_base", ROPE}, {"block_size", DMAX},
+            {"attention.layer_norm_rms_epsilon", EPS}, {"conv_kernel_size", 2}, {"conv_group_size", GROUP},
+            {"selector_rank", RANK}, {"selector_top_k", TOPK}, {"attention.sliding_window", WINDOW}};
+        for (auto & [k, v] : want) fd->expect(std::string("dflash.") + k, v);
+        fd->expect("tokenizer.ggml.mask_token_id", MASK_TOKEN);
+        const int64_t id = gguf_find_key(fd->g, "dflash.target_layers");
+        if (id < 0 || gguf_get_arr_n(fd->g, id) != size_t(NTAP)) fail("bad drafter target layers");
+        const auto * p = static_cast<const int32_t *>(gguf_get_arr_data(fd->g, id));
+        for (int i = 0; i < NTAP; ++i) if (p[i] != TAPS[i]) fail("unsupported drafter target layers");
+        for (const char * k : {"dflash.logit_scale", "dflash.final_logit_softcapping", "dflash.embedding_scale"})
+            if (gguf_find_key(fd->g, k) >= 0) fail(std::string("unsupported drafter setting ") + k);
+        for (const char * n : {"selector_predecessor.weight", "selector_successor.weight"}) {
+            auto * t = fd->info(n);
+            if (t->ne[0] != RANK || t->ne[1] != VOCAB) fail("bad drafter selector shape");
+        }
+    }
+    static std::string name(int l, const std::string & n) { return "blk." + std::to_string(l) + "." + n + ".weight"; }
+
+    void load_weights() {
+        const int n = gguf_get_n_tensors(f->g), nd = has_draft ? gguf_get_n_tensors(fd->g) : 0;
+        wctx  = ggml_init({ggml_tensor_overhead() * (n + nd + 1), nullptr, true});
+        cwctx = ggml_init({ggml_tensor_overhead() * (n + 1), nullptr, true});
+        cwbuf = ggml_backend_cpu_buffer_from_ptr(f->base, f->size);
+        if (!cwbuf) fail("cannot map the model for the CPU");
+        ggml_backend_buffer_set_usage(cwbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (int i = 0; i < n; ++i) {
+            const std::string nm = gguf_get_tensor_name(f->g, i);
+            int l = NLAYER;
+            if (nm.rfind("blk.", 0) == 0) l = atoi(nm.c_str() + 4);
+            else if (nm != "output.weight" && nm != "output_norm.weight") continue;
+            auto * t = ggml_dup_tensor(l < n_cpu ? cwctx : wctx, f->info(nm));
+            ggml_set_name(t, nm.c_str());
+            (l < n_cpu ? cw : w)[nm] = t;
+            if (l < n_cpu && ggml_backend_tensor_alloc(cwbuf, t, f->data(nm)) != GGML_STATUS_SUCCESS) fail("cannot place " + nm);
+        }
+        for (int i = 0; i < nd; ++i) {
+            const std::string nm = gguf_get_tensor_name(fd->g, i);
+            if (nm.rfind("selector_predecessor", 0) == 0 || nm.rfind("selector_successor", 0) == 0) continue;   // read on the host
+            dw[nm] = ggml_dup_tensor(wctx, fd->info(nm));
+            ggml_set_name(dw[nm], ("draft." + nm).c_str());
+        }
+        wbuf = ggml_backend_alloc_ctx_tensors(wctx, gpu);
+        if (!wbuf) fail("not enough VRAM for the weights; use more CPU layers");
+        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (auto & [nm, t] : w)  ggml_backend_tensor_set(t, f->data(nm), 0, ggml_nbytes(t));
+        for (auto & [nm, t] : dw) ggml_backend_tensor_set(t, fd->data(nm), 0, ggml_nbytes(t));
+    }
+
+    void side(Side & s, ggml_context * c, int l0, int l1) {
+        s.pos  = ggml_new_tensor_1d(c, GGML_TYPE_I32, TMAX);
+        s.ring = ggml_new_tensor_1d(c, GGML_TYPE_I32, TMAX);
+        s.cell = ggml_new_tensor_1d(c, GGML_TYPE_I32, TMAX);
+        s.mask_ring = ggml_new_tensor_1d(c, GGML_TYPE_F16, ring * TMAX);
+        s.mask_full = ggml_new_tensor_1d(c, GGML_TYPE_F16, pad(n_ctx) * TMAX);
+        for (int l = l0; l < l1; ++l) for (auto ** t : {&s.k[l], &s.v[l]})
+            *t = ggml_new_tensor_2d(c, GGML_TYPE_F16, HEAD * NKV, sliding(l) ? ring : pad(n_ctx));
+    }
+    // weights of one streamed layer: the attention half shares the area with each FFN matrix in turn
+    static const std::vector<std::vector<const char *>> & parts() {
+        static const std::vector<std::vector<const char *>> p = {
+            {"attn_norm", "attn_q", "attn_k", "attn_v", "attn_gate", "attn_output", "attn_q_norm", "attn_k_norm", "post_attention_norm"},
+            {"ffn_norm", "ffn_gate"}, {"ffn_up"}, {"post_ffw_norm", "ffn_down"}};
+        return p;
+    }
+    size_t stage_layout(bool place) {
+        const size_t align = ggml_backend_buft_get_alignment(ggml_backend_get_default_buffer_type(gpu));
+        const size_t keep = GGML_PAD(N * sizeof(float), align);      // ffn_norm stays valid while ffn_up replaces ffn_gate
+        size_t most = 0;
+        if (place) stctx = ggml_init({ggml_tensor_overhead() * 32, nullptr, true});
+        for (size_t i = 0; i < parts().size(); ++i) {
+            size_t off = i == 2 ? keep : 0;
+            for (const char * n : parts()[i]) {
+                auto * src = f->info(name(0, n));
+                if (place) {
+                    auto * t = sw[n] = ggml_dup_tensor(stctx, src);
+                    if (ggml_backend_tensor_alloc(gbuf, t, static_cast<uint8_t *>(stage->data) + off) != GGML_STATUS_SUCCESS) fail("cannot place the staging area");
+                }
+                off += GGML_PAD(ggml_backend_buft_get_alloc_size(ggml_backend_get_default_buffer_type(gpu), src), align);
+            }
+            most = std::max(most, off);
+        }
+        return most;
+    }
+    void make_state() {
+        const auto F = GGML_TYPE_F32;
+        gctx = ggml_init({ggml_tensor_overhead() * 256, nullptr, true});
+        cctx = ggml_init({ggml_tensor_overhead() * 256, nullptr, true});
+        side(H, cctx, 0, n_cpu);
+        side(G, gctx, n_cpu, NLAYER);
+        h_in  = ggml_new_tensor_2d(cctx, F, N, TMAX);
+        h_out = ggml_new_tensor_2d(cctx, F, N, TMAX);
+        h_tap = ggml_new_tensor_3d(cctx, F, N, TMAX, NTAP);
+        g_in = ggml_new_tensor_2d(gctx, F, N, TMAX);
+        stage = ggml_new_tensor_1d(gctx, GGML_TYPE_I8, stage_layout(false));
+        s_act = ggml_new_tensor_2d(gctx, F, NFF, TMAX);
+        for (auto ** t : {&s_k, &s_v}) *t = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, HEAD * NKV, std::max(ring, pad(n_ctx)));
+        ids  = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, TMAX);
+        logits = ggml_new_tensor_2d(gctx, F, VOCAB, DMAX);
+        if (has_draft) {
+            feat   = ggml_new_tensor_3d(gctx, F, N, TMAX, NTAP);
+            d_emb  = ggml_new_tensor_2d(gctx, F, N, DMAX);
+            d_pos  = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, DMAX);
+            d_cell = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, DMAX);
+            d_mask = ggml_new_tensor_1d(gctx, GGML_TYPE_F16, ring * DMAX);
+            for (int l = 0; l < DLAYER; ++l) for (auto ** t : {&d_k[l], &d_v[l]}) *t = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, HEAD * DKV, ring);
+            d_cand  = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, TOPK, DMAX);
+            d_unary = ggml_new_tensor_2d(gctx, F, TOPK, DMAX);
+            d_gate  = ggml_new_tensor_2d(gctx, F, RANK, DMAX);
+        }
+        gbuf = ggml_backend_alloc_ctx_tensors(gctx, gpu);
+        cbuf = ggml_backend_alloc_ctx_tensors(cctx, cpu);
+        if (!gbuf || !cbuf) fail("not enough memory for the decode state");
+        stage_layout(true);
+    }
+    void reset() {
+        ggml_backend_synchronize(gpu);
+        ggml_backend_buffer_clear(gbuf, 0);
+        ggml_backend_buffer_clear(cbuf, 0);
+        ring_pos.assign(ring, -1); dring_pos.assign(ring, -1); full_pos.assign(pad(n_ctx), -1);
+        n_past = last = 0;
+        st = Stats{};
+    }
+
+    // ---- graph building
+    ggml_context * c = nullptr;
+    ggml_cgraph * g = nullptr;
+    std::deque<Mul> * muls = nullptr;
+    int64_t T = 0;
+
+    ggml_tensor * v2(ggml_tensor * t, int64_t n, int64_t from = 0) { return ggml_view_2d(c, t, t->ne[0], n, t->nb[1], from * t->nb[1]); }
+    void store(ggml_tensor * src, ggml_tensor * dst) { ggml_build_forward_expand(g, ggml_cpy(c, src, dst)); }
+    ggml_tensor * rms(ggml_tensor * x, ggml_tensor * weight, float eps = EPS) { return ggml_mul(c, ggml_rms_norm(c, x, eps), weight); }
+    void begin(Seg & s, int nodes) {
+        s.ctx = ggml_init({ggml_tensor_overhead() * nodes + ggml_graph_overhead_custom(nodes, false), nullptr, true});
+        s.g = ggml_new_graph_custom(s.ctx, nodes, false);
+        c = s.ctx; g = s.g;
+    }
+    void finish(Seg & s, bool host) {
+        auto a = host ? calloc_ : galloc;
+        auto & size = host ? csize : gsize;
+        if (!ggml_gallocr_alloc_graph(a, s.g)) fail("graph allocation failed");
+        if (size && ggml_gallocr_get_buffer_size(a, 0) != size) fail("scratch buffer moved");
+    }
+
+    // linear layers that share an input also share its quantized copy on the CPU
+    struct In { ggml_tensor * x, * q; };
+    In input(ggml_tensor * x, bool host) {
+        if (!host || !fast) return {x, nullptr};
+        return {x, ggml_custom_4d(c, GGML_TYPE_I8, ggml_row_size(GGML_TYPE_Q8_K, x->ne[0]), x->ne[1], 1, 1, &x, 1, op_quantize, GGML_N_TASKS_MAX, nullptr)};
+    }
+    ggml_tensor * linear(ggml_tensor * weight, In in) {
+        if (!in.q) return ggml_mul_mat(c, weight, in.x);
+        muls->emplace_back(static_cast<const uint8_t *>(weight->data), weight->ne[0], weight->ne[1]);
+        return ggml_custom_4d(c, GGML_TYPE_F32, weight->ne[1], in.x->ne[1], 1, 1, &in.q, 1, op_mul, GGML_N_TASKS_MAX, &muls->back());
+    }
+    ggml_tensor * attend(ggml_backend_t be, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * kc, ggml_tensor * vc,
+                         ggml_tensor * cells, ggml_tensor * mask, int64_t nkv, int64_t heads_kv) {
+        auto * ix = ggml_view_1d(c, cells, T, 0);
+        ggml_build_forward_expand(g, ggml_set_rows(c, kc, ggml_reshape_2d(c, k, HEAD * heads_kv, T), ix));
+        ggml_build_forward_expand(g, ggml_set_rows(c, vc, ggml_reshape_2d(c, v, HEAD * heads_kv, T), ix));
+        auto kv = [&](ggml_tensor * t) {
+            return ggml_permute(c, ggml_view_3d(c, t, HEAD, heads_kv, nkv, HEAD * ggml_type_size(t->type), t->nb[1], 0), 0, 2, 1, 3);
+        };
+        auto * m = ggml_view_2d(c, mask, nkv, T, nkv * sizeof(ggml_fp16_t), 0);
+        auto * y = ggml_flash_attn_ext(c, ggml_permute(c, q, 0, 2, 1, 3), kv(kc), kv(vc), m, 1.0f / std::sqrt(float(HEAD)), 0.0f, 0.0f);
+        if (!ggml_backend_supports_op(be, y)) fail("flash attention is not supported by this backend");
+        return ggml_reshape_2d(c, y, HEAD * NHEAD, T);
+    }
+    ggml_tensor * rope(ggml_tensor * x, ggml_tensor * pos, int mode) {
+        return ggml_rope_ext(c, x, ggml_view_1d(c, pos, T, 0), nullptr, HEAD, mode, 0, ROPE, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+    }
+    template <class F> ggml_tensor * attn_half(F && W, ggml_tensor * h, bool host, bool slide, ggml_tensor * kc, ggml_tensor * vc, int64_t nring, int64_t nfull) {
+        auto & s = host ? H : G;
+        auto x = input(rms(h, W("attn_norm")), host);
+        auto * q = rms(ggml_reshape_3d(c, linear(W("attn_q"), x), HEAD, NHEAD, T), W("attn_q_norm"));
+        auto * k = rms(ggml_reshape_3d(c, linear(W("attn_k"), x), HEAD, NKV, T), W("attn_k_norm"));
+        auto * v = linear(W("attn_v"), x);
+        if (slide) { q = rope(q, s.pos, GGML_ROPE_TYPE_NORMAL); k = rope(k, s.pos, GGML_ROPE_TYPE_NORMAL); }
+        auto * y = slide ? attend(host ? cpu : gpu, q, k, v, kc, vc, s.ring, s.mask_ring, nring, NKV)
+                         : attend(host ? cpu : gpu, q, k, v, kc, vc, s.cell, s.mask_full, nfull, NKV);
+        y = ggml_mul(c, y, ggml_sigmoid(c, linear(W("attn_gate"), x)));
+        return ggml_add(c, h, rms(linear(W("attn_output"), input(y, host)), W("post_attention_norm"), POST_EPS));
+    }
+    ggml_tensor * layer(int l, ggml_tensor * h, bool host, int64_t nring, int64_t nfull) {
+        auto & s = host ? H : G;
+        auto W = [&](const char * n) { return (host ? cw : w).at(name(l, n)); };
+        h = attn_half(W, h, host, sliding(l), s.k[l], s.v[l], nring, nfull);
+        auto z = input(rms(h, W("ffn_norm")), host);
+        auto * y = ggml_mul(c, ggml_silu(c, linear(W("ffn_gate"), z)), linear(W("ffn_up"), z));
+        return ggml_add(c, h, rms(linear(W("ffn_down"), input(y, host)), W("post_ffw_norm"), POST_EPS));
+    }
+    void build_stream(Plan & p, int64_t nring, int64_t nfull) {
+        auto W = [&](const char * n) { return sw.at(n); };
+        auto open = [&](Seg & s) { begin(s, 256); return v2(g_in, T); };
+        for (int i = 0; i < 2; ++i) {
+            auto * h = open(p.attn[i]);
+            store(attn_half(W, h, false, i == 1, s_k, s_v, nring, nfull), v2(g_in, T));
+            finish(p.attn[i], false);
+        }
+        auto * h = open(p.ffn[0]);
+        store(ggml_silu(c, ggml_mul_mat(c, W("ffn_gate"), rms(h, W("ffn_norm")))), v2(s_act, T));
+        finish(p.ffn[0], false);
+        h = open(p.ffn[1]);
+        store(ggml_mul(c, v2(s_act, T), ggml_mul_mat(c, W("ffn_up"), rms(h, W("ffn_norm")))), v2(s_act, T));
+        finish(p.ffn[1], false);
+        h = open(p.ffn[2]);
+        store(ggml_add(c, h, rms(ggml_mul_mat(c, W("ffn_down"), v2(s_act, T)), W("post_ffw_norm"), POST_EPS)), v2(g_in, T));
+        finish(p.ffn[2], false);
+        if (has_draft) for (int i = 0; i < NTAP; ++i) if (TAPS[i] < n_cpu) {
+            h = open(p.tap[i]);
+            store(h, tap_view(feat, i));
+            finish(p.tap[i], false);
+        }
+    }
+    static int tap(int l) { for (int i = 0; i < NTAP; ++i) if (TAPS[i] == l) return i; return -1; }
+    ggml_tensor * tap_view(ggml_tensor * t, int i) { return ggml_view_2d(c, t, N, T, t->nb[1], i * t->nb[2]); }
+
+    ggml_tensor * conv(ggml_tensor * x, ggml_tensor * dyn, ggml_tensor * base, int side) {   // causal, kernel 2, per group of 16
+        ggml_tensor * out = nullptr;
+        for (int t = 0; t < std::min<int64_t>(2, T); ++t) {
+            const size_t fs = sizeof(float);
+            auto * co = ggml_cont_3d(c, ggml_view_2d(c, dyn, NGROUP, T, dyn->nb[1], (side * 2 + t) * NGROUP * fs), 1, NGROUP, T);
+            auto * wt = ggml_add(c, ggml_repeat_4d(c, co, GROUP, NGROUP, T, 1), ggml_view_2d(c, base, GROUP, NGROUP, GROUP * fs, side * base->nb[2] + t * base->nb[1]));
+            auto * val = t ? ggml_pad_ext(c, ggml_cont(c, v2(x, T - t)), 0, 0, t, 0, 0, 0, 0, 0) : x;
+            auto * term = ggml_mul(c, ggml_reshape_2d(c, wt, N, T), val);
+            out = out ? ggml_add(c, out, term) : term;
+        }
+        return out;
+    }
+    void inject(int64_t nring) {                    // fuse the target's features and write the drafter's K/V
+        (void) nring;
+        auto * x = ggml_cont_2d(c, ggml_permute(c, ggml_view_3d(c, feat, N, T, NTAP, feat->nb[1], feat->nb[2], 0), 0, 2, 1, 3), N * NTAP, T);
+        x = rms(ggml_mul_mat(c, dw.at("fc.weight"), x), dw.at("enc.output_norm.weight"));
+        auto * ix = ggml_view_1d(c, G.ring, T, 0);
+        for (int l = 0; l < DLAYER; ++l) {
+            auto * k = rms(ggml_reshape_3d(c, ggml_mul_mat(c, dw.at(name(l, "attn_k")), x), HEAD, DKV, T), dw.at(name(l, "attn_k_norm")));
+            k = rope(k, G.pos, GGML_ROPE_TYPE_NEOX);
+            ggml_build_forward_expand(g, ggml_set_rows(c, d_k[l], ggml_reshape_2d(c, k, HEAD * DKV, T), ix));
+            ggml_build_forward_expand(g, ggml_set_rows(c, d_v[l], ggml_mul_mat(c, dw.at(name(l, "attn_v")), x), ix));
+        }
+    }
+
+    Plan & decode_plan(int n, int rows, bool want_logits, int64_t nring, int64_t nfull) {
+        const auto key = std::make_tuple(n, rows, int(want_logits), nring, nfull);
+        auto it = plans.find(key);
+        if (it != plans.end()) return *it->second;
+        auto p = std::make_unique<Plan>();
+        T = n; muls = &p->muls;
+        ggml_tensor * h;
+        if (T >= STREAM_MIN) build_stream(*p, nring, nfull);
+        else {
+            begin(p->cpu, 4096);
+            h = ggml_rms_norm(c, v2(h_in, T), EPS);
+            for (int l = 0; l < n_cpu; ++l) {
+                if (has_draft && tap(l) >= 0) store(h, tap_view(h_tap, tap(l)));
+                h = layer(l, h, true, nring, nfull);
+            }
+            store(h, v2(h_out, T));
+            finish(p->cpu, true);
+        }
+
+        begin(p->gpu, 4096);
+        h = v2(g_in, T);
+        for (int l = n_cpu; l < NLAYER; ++l) {
+            if (has_draft && tap(l) >= 0) store(h, tap_view(feat, tap(l)));
+            h = layer(l, h, false, nring, nfull);
+        }
+        if (rows) {
+            auto * lg = ggml_mul_mat(c, w.at("output.weight"), rms(v2(h, rows, T - rows), w.at("output_norm.weight")));
+            store(ggml_argmax(c, lg), ggml_view_1d(c, ids, rows, 0));
+            if (want_logits) store(ggml_scale(c, ggml_tanh(c, ggml_scale(c, lg, LOGIT_SCALE / SOFTCAP)), SOFTCAP), v2(logits, rows));
+        }
+        if (has_draft) inject(nring);
+        ggml_build_forward_expand(g, h);
+        finish(p->gpu, false);
+        return *(plans[key] = std::move(p));
+    }
+    Plan & draft_plan(int n, int64_t nring) {
+        const auto key = std::make_tuple(-n, 0, 0, nring, int64_t(0));
+        auto it = plans.find(key);
+        if (it != plans.end()) return *it->second;
+        auto p = std::make_unique<Plan>();
+        T = n;
+        begin(p->gpu, 2048);
+        auto D = [&](int l, const char * s) { return dw.at(name(l, s)); };
+        auto * h = v2(d_emb, T);
+        for (int l = 0; l < DLAYER; ++l) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            auto * x = rms(h, D(l, "attn_norm"));
+            auto * dyn = ggml_mul_mat(c, D(l, "attn_conv_proj"), x);
+            auto * base = dw.at(b + "attn_conv_base");
+            x = conv(x, dyn, base, 0);
+            auto * q = rms(ggml_reshape_3d(c, ggml_mul_mat(c, D(l, "attn_q"), x), HEAD, NHEAD, T), D(l, "attn_q_norm"));
+            auto * k = rms(ggml_reshape_3d(c, ggml_mul_mat(c, D(l, "attn_k"), x), HEAD, DKV, T), D(l, "attn_k_norm"));
+            auto * v = ggml_mul_mat(c, D(l, "attn_v"), x);
+            auto * y = attend(gpu, rope(q, d_pos, GGML_ROPE_TYPE_NEOX), rope(k, d_pos, GGML_ROPE_TYPE_NEOX), v, d_k[l], d_v[l], d_cell, d_mask, nring, DKV);
+            h = ggml_add(c, h, conv(ggml_mul_mat(c, D(l, "attn_output"), y), dyn, base, 1));
+            x = rms(h, D(l, "ffn_norm"));
+            dyn = ggml_mul_mat(c, D(l, "ffn_conv_proj"), x);
+            base = dw.at(b + "ffn_conv_base");
+            x = conv(x, dyn, base, 0);
+            y = ggml_mul(c, ggml_silu(c, ggml_mul_mat(c, D(l, "ffn_gate"), x)), ggml_mul_mat(c, D(l, "ffn_up"), x));
+            h = ggml_add(c, h, conv(ggml_mul_mat(c, D(l, "ffn_down"), y), dyn, base, 1));
+        }
+        h = rms(v2(h, T - 1, 1), dw.at("output_norm.weight"));
+        auto * lg = ggml_mul_mat(c, w.at("output.weight"), h);
+        auto * top = ggml_top_k(c, lg, TOPK);
+        store(top, v2(d_cand, T - 1));
+        store(ggml_reshape_2d(c, ggml_get_rows(c, ggml_reshape_3d(c, lg, 1, VOCAB, T - 1), top), TOPK, T - 1), v2(d_unary, T - 1));
+        store(ggml_mul_mat(c, dw.at("selector_hidden.weight"), h), v2(d_gate, T - 1));
+        finish(p->gpu, false);
+        return *(plans[key] = std::move(p));
+    }
+    void reserve() {      // size the scratch buffers for the largest shapes before any graph that is kept
+        const int64_t r = ring, full = pad(n_ctx);
+        for (int round = 0; round < 2; ++round) {
+            decode_plan(TMAX, 1, true, r, full);
+            decode_plan(DMAX, DMAX, true, r, full);
+            if (has_draft) draft_plan(DMAX, r);
+            plans.clear();
+            if (round == 0) { gsize = 0; csize = 0; }
+        }
+        gsize = ggml_gallocr_get_buffer_size(galloc, 0);
+        csize = ggml_gallocr_get_buffer_size(calloc_, 0);
+    }
+
+    // ---- execution
+    void fill_mask(std::vector<ggml_fp16_t> & m, const std::vector<int64_t> & held, int64_t nkv, int64_t p0, int64_t n, int64_t window, bool causal) const {
+        static const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f), inf = ggml_fp32_to_fp16(-INFINITY);
+        m.resize(nkv * n);
+        for (int64_t t = 0; t < n; ++t) {
+            const int64_t q = p0 + t, hi = causal ? q : p0 + n - 1;
+            for (int64_t i = 0; i < nkv; ++i) m[t * nkv + i] = held[i] >= 0 && held[i] <= hi && q - held[i] < window ? zero : inf;
+        }
+    }
+    void embed(const int32_t * tok, int64_t n, float * out) const {
+        auto * t = f->info("token_embd.weight");
+        const auto to = ggml_get_type_traits(t->type)->to_float;
+        const uint8_t * d = f->data("token_embd.weight");
+        const size_t row = ggml_row_size(t->type, N);
+        for (int64_t i = 0; i < n; ++i) {
+            if (tok[i] < 0 || tok[i] >= VOCAB) fail("token id out of range");
+            to(d + tok[i] * row, out + i * N, N);
+        }
+    }
+    static void set(ggml_tensor * t, const void * d, size_t n) { ggml_backend_tensor_set(t, d, 0, n); }
+
+    void go(Seg & s) { if (ggml_backend_graph_compute_async(gpu, s.g) != GGML_STATUS_SUCCESS) fail("GPU graph failed"); }
+    void stream(Plan & p, const float * e, const std::vector<int32_t> & ring_cells, int64_t p0, int64_t n, int64_t nring, int64_t nfull) {
+        std::vector<float> x(N * n);               // embeddings enter normalized
+        for (int64_t t = 0; t < n; ++t) {
+            double sum = 0;
+            for (int64_t i = 0; i < N; ++i) sum += double(e[t * N + i]) * e[t * N + i];
+            const float k = 1.0f / std::sqrt(float(sum / N) + EPS);
+            for (int64_t i = 0; i < N; ++i) x[t * N + i] = e[t * N + i] * k;
+        }
+        set(g_in, x.data(), sizeof(float) * x.size());
+        const size_t row = s_k->nb[1];
+        for (int l = 0; l < n_cpu; ++l) {
+            if (has_draft && tap(l) >= 0) go(p.tap[tap(l)]);
+            const bool sl = sliding(l);
+            ggml_tensor * host[2] = {H.k[l], H.v[l]}, * dev[2] = {s_k, s_v};
+            if (p0) for (int i = 0; i < 2; ++i) ggml_backend_tensor_set_async(gpu, dev[i], host[i]->data, 0, row * std::min(sl ? nring : nfull, p0));
+            for (int part = 0; part < 4; ++part) {
+                for (const char * nm : parts()[part]) ggml_backend_tensor_set_async(gpu, sw.at(nm), cw.at(name(l, nm))->data, 0, ggml_nbytes(sw.at(nm)));
+                go(part ? p.ffn[part - 1] : p.attn[sl]);
+            }
+            for (int64_t a = 0; a < n;) {          // new K/V rows go back to the host cache, split where the ring wraps
+                const int64_t cell = sl ? ring_cells[a] : p0 + a, len = sl ? std::min(n - a, ring - cell) : n - a;
+                for (int i = 0; i < 2; ++i) ggml_backend_tensor_get_async(gpu, dev[i], static_cast<uint8_t *>(host[i]->data) + cell * row, cell * row, len * row);
+                a += len;
+            }
+            ggml_backend_synchronize(gpu);
+        }
+    }
+
+    // appends n tokens; greedy ids (and logits) of the last `rows` positions
+    void decode(const int32_t * tok, int n, int rows, int32_t * out, float * lg) {
+        if (n < 1 || n > TMAX || rows < 0 || rows > std::min<int>(n, DMAX) || (rows && !out)) fail("bad batch");
+        if (n_past + n > n_ctx) fail("context is full");
+        const int64_t p0 = n_past;
+        std::vector<float> e(N * n);
+        embed(tok, n, e.data());
+
+        const int64_t nring = std::min(pad(p0 + n), ring), nfull = std::min(pad(p0 + n), pad(n_ctx));
+        auto & p = decode_plan(n, rows, lg != nullptr, nring, nfull);
+        std::vector<int32_t> pos(n), rc(n), fc(n);
+        for (int i = 0; i < n; ++i) {
+            pos[i] = p0 + i; rc[i] = (p0 + i) % ring; fc[i] = p0 + i;
+            ring_pos[rc[i]] = dring_pos[rc[i]] = full_pos[fc[i]] = p0 + i;
+        }
+        std::vector<ggml_fp16_t> mr, mf;
+        fill_mask(mr, ring_pos, nring, p0, n, WINDOW, true);
+        fill_mask(mf, full_pos, nfull, p0, n, INT64_MAX, true);
+        for (auto * s : {&H, &G}) {
+            set(s->pos, pos.data(), 4 * n); set(s->ring, rc.data(), 4 * n); set(s->cell, fc.data(), 4 * n);
+            set(s->mask_ring, mr.data(), 2 * mr.size()); set(s->mask_full, mf.data(), 2 * mf.size());
+        }
+        auto t0 = clk::now();
+        const bool streamed = n >= STREAM_MIN;
+        if (streamed) {
+            stream(p, e.data(), rc, p0, n, nring, nfull);
+            st.stream += since(t0);
+        } else {
+            set(h_in, e.data(), sizeof(float) * N * n);
+            if (ggml_backend_graph_compute(cpu, p.cpu.g) != GGML_STATUS_SUCCESS) fail("CPU graph failed");
+            st.cpu += since(t0);
+        }
+        t0 = clk::now();
+        if (!streamed) set(g_in, h_out->data, sizeof(float) * N * n);
+        if (has_draft && !streamed) for (int i = 0; i < NTAP; ++i) if (TAPS[i] < n_cpu)
+            ggml_backend_tensor_set(feat, static_cast<const uint8_t *>(h_tap->data) + i * h_tap->nb[2], i * feat->nb[2], sizeof(float) * N * n);
+        if (ggml_backend_graph_compute(gpu, p.gpu.g) != GGML_STATUS_SUCCESS) fail("GPU graph failed");
+        if (rows) ggml_backend_tensor_get(ids, out, 0, 4 * rows);
+        if (rows && lg) ggml_backend_tensor_get(logits, lg, 0, sizeof(float) * VOCAB * rows);
+        st.gpu += since(t0);
+        ++st.passes; st.tokens += n;
+        n_past += n; last = n;
+        prune(nring, nfull);
+    }
+    void rollback(int64_t n) {
+        if (n < 0 || n > last) fail("can only roll back tokens of the last batch");
+        n_past -= n; last -= n;
+    }
+    // proposes up to k tokens that follow `anchor`, the token at position n_past that has not been decoded yet
+    int draft(int32_t anchor, int k, float p_min, int32_t * out) {
+        if (!has_draft) fail("no drafter was loaded");
+        if (k < 1 || k >= DMAX) fail("draft length must be 1..15");
+        if (n_past < 1) fail("the drafter needs context");
+        const auto t0 = clk::now();
+        const int64_t n = k + 1, p0 = n_past, nring = std::min(pad(p0 + n), ring);
+        std::vector<int32_t> tok(n, MASK_TOKEN), pos(n), cell(n);
+        tok[0] = anchor;
+        std::vector<float> e(N * n);
+        embed(tok.data(), n, e.data());
+        auto & p = draft_plan(n, nring);
+        for (int64_t i = 0; i < n; ++i) { pos[i] = p0 + i; cell[i] = (p0 + i) % ring; dring_pos[cell[i]] = p0 + i; }
+        std::vector<ggml_fp16_t> m;
+        fill_mask(m, dring_pos, nring, p0, n, WINDOW, false);
+        set(d_emb, e.data(), sizeof(float) * e.size());
+        set(d_pos, pos.data(), 4 * n); set(d_cell, cell.data(), 4 * n); set(d_mask, m.data(), 2 * m.size());
+        if (ggml_backend_graph_compute(gpu, p.gpu.g) != GGML_STATUS_SUCCESS) fail("drafter graph failed");
+        int32_t cand[DMAX][TOPK];
+        float un[DMAX][TOPK], gate[DMAX][RANK];
+        ggml_backend_tensor_get(d_cand, cand, 0, sizeof(cand[0]) * k);
+        ggml_backend_tensor_get(d_unary, un, 0, sizeof(un[0]) * k);
+        ggml_backend_tensor_get(d_gate, gate, 0, sizeof(gate[0]) * k);
+
+        // greedy walk over the candidates: unary score plus a gated bigram term
+        const auto * tp_ = fd->info("selector_predecessor.weight");
+        const auto to = ggml_get_type_traits(tp_->type)->to_float;
+        const size_t row = ggml_row_size(tp_->type, RANK);
+        const uint8_t * prev = fd->data("selector_predecessor.weight"), * next = fd->data("selector_successor.weight");
+        int made = 0;
+        int32_t from = anchor;
+        for (int i = 0; i < k; ++i) {
+            float a[RANK], b[RANK], s[TOPK], sum = 0;
+            to(prev + from * row, a, RANK);
+            for (int r = 0; r < RANK; ++r) a[r] *= gate[i][r];
+            int best = 0;
+            for (int j = 0; j < TOPK; ++j) {
+                if (cand[i][j] < 0 || cand[i][j] >= VOCAB) fail("drafter produced a bad candidate");
+                to(next + cand[i][j] * row, b, RANK);
+                s[j] = un[i][j];
+                for (int r = 0; r < RANK; ++r) s[j] += a[r] * b[r];
+                if (s[j] > s[best]) best = j;
+            }
+            for (int j = 0; j < TOPK; ++j) sum += std::exp(s[j] - s[best]);
+            if (1.0f / sum < p_min) break;
+            out[made++] = from = cand[i][best];
+        }
+        st.draft += since(t0); ++st.drafts;
+        return made;
+    }
+    void prune(int64_t nring, int64_t nfull) {      // drop graphs of outgrown cache sizes and of prefill batches
+        for (auto it = plans.begin(); it != plans.end();) {
+            const auto & [n, rows, lg, r, full] = it->first;
+            const bool old = r < nring || (n > 0 && (full < nfull || n > DMAX));
+            it = old ? plans.erase(it) : std::next(it);
+        }
+    }
+};
+
+} // namespace wmg
+
+static thread_local std::string g_err;
+#define GUARD(bad, ...) try { __VA_ARGS__ } catch (const std::exception & e) { g_err = e.what(); return bad; }
+
+extern "C" {
+const char * wmg_error() { return g_err.c_str(); }
+void * wmg_open(const char * model, const char * drafter, const char * plugins, int n_ctx, int threads, int cpu_layers, int fast) {
+    GUARD(nullptr, return new wmg::Engine(model, drafter, plugins, n_ctx, threads, cpu_layers, fast != 0);)
+}
+void wmg_close(void * h) { delete static_cast<wmg::Engine *>(h); }
+int wmg_reset(void * h) { GUARD(1, static_cast<wmg::Engine *>(h)->reset(); return 0;) }
+int wmg_decode(void * h, const int32_t * tok, int n, int rows, int32_t * ids, float * logits) {
+    GUARD(1, static_cast<wmg::Engine *>(h)->decode(tok, n, rows, ids, logits); return 0;)
+}
+int wmg_rollback(void * h, int n) { GUARD(1, static_cast<wmg::Engine *>(h)->rollback(n); return 0;) }
+int wmg_draft(void * h, int32_t anchor, int k, float p_min, int32_t * out) {
+    GUARD(-1, return static_cast<wmg::Engine *>(h)->draft(anchor, k, p_min, out);)
+}
+void wmg_stats(void * h, double * out) {
+    const auto & s = static_cast<wmg::Engine *>(h)->st;
+    const double v[] = {s.cpu, s.gpu, s.draft, double(s.passes), double(s.tokens), double(s.drafts), s.stream};
+    std::copy(std::begin(v), std::end(v), out);
+}
+}
