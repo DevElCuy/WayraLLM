@@ -26,6 +26,7 @@ ARCH_OVERRIDES = {
     "PhimoeForCausalLM": "AirLLMPhiMoE",
     "OlmoeForCausalLM": "AirLLMOlmoe",
     "Qwen3_5ForConditionalGeneration": "AirLLMQwen3_5",
+    "MuseGlimmerForConditionalGeneration": "AirLLMMuseGlimmer",
     "Qwen4ExpForConditionalGeneration": "AirLLMQwen4Exp",
 }
 

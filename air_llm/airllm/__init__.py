@@ -35,6 +35,7 @@ else:
         ("AirLLMPhiMoE", ".airllm_phimoe"),
         ("AirLLMOlmoe", ".airllm_olmoe"),
         ("AirLLMQwen3_5", ".airllm_qwen3_5"),
+        ("AirLLMMuseGlimmer", ".airllm_muse_glimmer"),
         ("AirLLMQwen4Exp", ".airllm_qwen4_exp"),
         ("AirLLMLoRA", ".airllm_lora"),
         ("AirLLMLoRAQwen4Exp", ".airllm_lora"),
