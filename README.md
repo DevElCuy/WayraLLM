@@ -436,7 +436,7 @@ model.tokenizer.decode(generation_output.sequences[0])
 
 AirLLM works out of the box with **virtually every popular open LLM** — just pass its Hugging Face ID to `AutoModel.from_pretrained(...)`. That covers all the major families:
 
-**Llama** (2 / 3 / 3.1 / 3.3 / 4) · **Qwen** (1 / 2 / 2.5 / 3 / 3.5 / 3.8, including MoE, Flash-Next, FP8, and native VL) · **DeepSeek** (V2 / V3 / R1) · **Mistral & Mixtral** · **Phi** · **Gemma** · **ChatGLM** · **Baichuan** · **InternLM** · **Yi** · **Kimi K3** — and most new models the day they're released.
+**Llama** (2 / 3 / 3.1 / 3.3 / 4) · **Qwen** (1 / 2 / 2.5 / 3 / 3.5 / 3.8, including MoE, Flash-Next, FP8, and native VL) · **DeepSeek** (V2 / V3 / R1) · **Mistral & Mixtral** · **Phi & PhiMoE** (3.5-MoE) · **OLMoE** · **Muse Glimmer** (30B multimodal text decoder) · **Gemma** · **ChatGLM** · **Baichuan** · **InternLM** · **Yi** · **Kimi K3** — and most new models the day they're released.
 
 ### Tiny GPU, huge models
 
@@ -445,6 +445,9 @@ The trick: AirLLM only ever keeps **one layer on the GPU at a time**, so the VRA
 | Model | Size | GPU VRAM |
 |---|---|---|
 | Qwen3 / Mistral / Phi (≈8B) | 8B | **~1–2 GB** |
+| OLMoE (1B active / 7B total) | 7B (MoE) | **~1–2 GB** |
+| Phi-3.5-MoE (6.6B active / 42B total) | 42B (MoE) | **~2.5–3 GB** |
+| Muse Glimmer 1.5 (text decoder) | 30B | **~1.7 GB** |
 | Qwen3-30B / Mixtral (MoE) | 30–47B | **~1–3 GB** |
 | Qwen3.8-27B (dense VL) | 27B | **3.33 GB** |
 | Qwen3.8-Flash-Next (MoE + PLE) | ~180B | **5.95 GB** |
