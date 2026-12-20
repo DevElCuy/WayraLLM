@@ -1,6 +1,6 @@
 """DFlash speculative drafting engine for Muse Glimmer 1.5."""
 from pathlib import Path
-from typing import List, Tuple, Optional
+from typing import List, Tuple, Optional, Callable
 import torch
 import torch.nn.functional as F
 from .gguf_muse_block import MuseGGUFBlockReader
@@ -12,6 +12,8 @@ class WayraDFlashDrafter:
     Takes tap hidden states at layers [2, 14, 26, 38, 50] from the target model
     and drafts candidate tokens in a single forward pass.
     """
+
+    MASK_TOKEN_ID: int = 201818
 
     def __init__(self, path: str, device: str = 'cpu', max_tensor_bytes: int = 1024 << 20):
         self.device = torch.device(device)
@@ -65,15 +67,32 @@ class WayraDFlashDrafter:
         return residual + ffn_out
 
     @torch.inference_mode()
-    def draft(self, taps: dict, target_output_weight: torch.Tensor, n_draft: int = 3) -> List[int]:
-        """Draft n_draft candidate tokens given target taps."""
-        cur = self.encode_taps(taps)
+    def draft(
+        self,
+        taps: dict,
+        target_project_fn: Callable[[object, torch.Tensor], torch.Tensor],
+        target_output_tensor: object,
+        anchor_token: int,
+        embed_fn: Callable[[int], torch.Tensor],
+        n_draft: int = 3,
+    ) -> List[int]:
+        """Draft a block of n_draft candidate tokens using discrete diffusion denoising."""
+        # 1. Embed anchor token + mask tokens: [1 + n_draft, 6656]
+        input_tokens = [anchor_token] + [self.MASK_TOKEN_ID] * n_draft
+        inp_embd = torch.cat([embed_fn(t) for t in input_tokens], dim=0).to(self.device)
+        cur = F.rms_norm(inp_embd, (6656,), eps=1e-5)
+
+        # 2. Add encoder tap condition to anchor position
+        if taps is not None:
+            h_enc = self.encode_taps(taps)
+            cur[:1] = cur[:1] + h_enc
+
+        # 3. Forward through 5 DFlash blocks
         for l in range(self.n_layers):
             cur = self.block_step(cur, l)
         cur = F.rms_norm(cur, (6656,), self.out_norm, 1e-5)
 
-        # Project through LM head
-        logits = F.linear(cur, target_output_weight)
-        token = logits.argmax(dim=-1).item()
-        # For multi-token block drafting, return list of candidates
-        return [token]
+        # 4. Project positions 1..n_draft through LM head to obtain candidate tokens
+        logits = target_project_fn(target_output_tensor, cur[1:])
+        candidates = logits.argmax(dim=-1).tolist()
+        return candidates
