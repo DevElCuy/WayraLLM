@@ -46,6 +46,23 @@ def _setup_symbols(lib):
     ]
     lib.wayra_muse_cpu_block.restype = C.c_int
 
+    # Qwen4 Slot Engine
+    lib.wayra_qwen4_slot_init.argtypes = [
+        C.c_char_p, C.c_bool,
+        C.c_void_p, C.c_size_t, C.c_int,
+        C.c_void_p, C.c_size_t, C.c_int,
+        C.c_void_p, C.c_size_t, C.c_int
+    ]
+    lib.wayra_qwen4_slot_init.restype = C.c_void_p
+
+    lib.wayra_qwen4_slot_forward.argtypes = [
+        C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p
+    ]
+    lib.wayra_qwen4_slot_forward.restype = C.c_int
+
+    lib.wayra_qwen4_slot_free.argtypes = [C.c_void_p]
+    lib.wayra_qwen4_slot_free.restype = None
+
 
 class WayraOlmoePipeline:
     """Pre-allocated VRAM fused GPU pipeline for OLMoE layers."""
@@ -85,6 +102,42 @@ class WayraOlmoePipeline:
     def close(self):
         if self.handle:
             self.lib.wayra_olmoe_pipeline_free(self.handle)
+            self.handle = None
+
+    def __del__(self):
+        self.close()
+
+
+class WayraQwen4SlotEngine:
+    """Native active top-8 expert slot dispatcher for Qwen4-35B-A3B."""
+
+    def __init__(self, gate_tensor, up_tensor, down_tensor, use_gpu=True, plugins_path=_PLUGINS):
+        self.lib = get_native_lib()
+        self.handle = self.lib.wayra_qwen4_slot_init(
+            plugins_path, use_gpu,
+            gate_tensor.data.ctypes.data, gate_tensor.n_bytes, gate_tensor.tensor_type.value,
+            up_tensor.data.ctypes.data, up_tensor.n_bytes, up_tensor.tensor_type.value,
+            down_tensor.data.ctypes.data, down_tensor.n_bytes, down_tensor.tensor_type.value
+        )
+        if not self.handle:
+            raise RuntimeError("Failed to initialize Qwen4 native slot session")
+
+    def forward(self, input_tensor: torch.Tensor, indices: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(input_tensor)
+        rc = self.lib.wayra_qwen4_slot_forward(
+            self.handle,
+            input_tensor.data_ptr(),
+            indices.data_ptr(),
+            weights.data_ptr(),
+            out.data_ptr()
+        )
+        if rc != 0:
+            raise RuntimeError(f"Qwen4 slot forward execution failed with code {rc}")
+        return out
+
+    def close(self):
+        if hasattr(self, 'handle') and self.handle:
+            self.lib.wayra_qwen4_slot_free(self.handle)
             self.handle = None
 
     def __del__(self):

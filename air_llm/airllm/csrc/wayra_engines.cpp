@@ -340,3 +340,129 @@ extern "C" int wayra_muse_cpu_block(void * handle, void * const * packed, const 
     ggml_backend_tensor_get(v, cache_v, 0, ggml_nbytes(v));
     return 0;
 }
+// ============================================================================
+// Qwen4-35B-A3B Active Expert Slot Dispatcher Engine
+// ============================================================================
+
+namespace qwen4 {
+constexpr int hidden_dim = 2048;
+constexpr int ffn_dim = 512;
+constexpr int n_expert = 256;
+constexpr int n_expert_used = 8;
+
+struct SlotSession {
+    ggml_backend_t backend = nullptr;
+    ggml_context * weights = nullptr;
+    ggml_backend_buffer_t weight_buf = nullptr;
+
+    ggml_tensor * w_gate = nullptr;
+    ggml_tensor * w_up = nullptr;
+    ggml_tensor * w_down = nullptr;
+
+    ggml_context * ctx = nullptr;
+    ggml_cgraph * graph = nullptr;
+    ggml_backend_buffer_t scratch = nullptr;
+
+    ggml_tensor * input = nullptr;
+    ggml_tensor * indices = nullptr;
+    ggml_tensor * weights_tensor = nullptr;
+    ggml_tensor * output = nullptr;
+    bool initialized = false;
+};
+}
+
+extern "C" void * wayra_qwen4_slot_init(const char * plugins, bool use_gpu,
+                                        void * gate_data, size_t gate_bytes, int gate_type,
+                                        void * up_data, size_t up_bytes, int up_type,
+                                        void * down_data, size_t down_bytes, int down_type) {
+    ggml_backend_load_all_from_path(plugins);
+    auto dev_type = use_gpu ? GGML_BACKEND_DEVICE_TYPE_GPU : GGML_BACKEND_DEVICE_TYPE_CPU;
+    auto backend = ggml_backend_init_by_type(dev_type, nullptr);
+    if (!backend) return nullptr;
+
+    auto s = new qwen4::SlotSession();
+    s->backend = backend;
+    s->weights = ggml_init({ggml_tensor_overhead() * 3 + 1024, nullptr, true});
+
+    s->w_gate = ggml_new_tensor_3d(s->weights, static_cast<ggml_type>(gate_type), qwen4::hidden_dim, qwen4::ffn_dim, qwen4::n_expert);
+    s->w_up   = ggml_new_tensor_3d(s->weights, static_cast<ggml_type>(up_type),   qwen4::hidden_dim, qwen4::ffn_dim, qwen4::n_expert);
+    s->w_down = ggml_new_tensor_3d(s->weights, static_cast<ggml_type>(down_type), qwen4::ffn_dim, qwen4::hidden_dim, qwen4::n_expert);
+
+    s->weight_buf = ggml_backend_alloc_ctx_tensors(s->weights, backend);
+    if (!s->weight_buf) {
+        delete s;
+        return nullptr;
+    }
+
+    ggml_backend_tensor_set(s->w_gate, gate_data, 0, gate_bytes);
+    ggml_backend_tensor_set(s->w_up, up_data, 0, up_bytes);
+    ggml_backend_tensor_set(s->w_down, down_data, 0, down_bytes);
+
+    // Build static decode MoE evaluation graph (n=1, top-8 experts)
+    constexpr size_t graph_cap = 256;
+    s->ctx = ggml_init({ggml_tensor_overhead() * graph_cap + ggml_graph_overhead_custom(graph_cap, false), nullptr, true});
+    auto ctx = s->ctx;
+
+    s->input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, qwen4::hidden_dim, 1);
+    s->indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, qwen4::n_expert_used);
+    s->weights_tensor = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, qwen4::n_expert_used);
+
+    ggml_tensor * moe_out = nullptr;
+    for (int idx = 0; idx < qwen4::n_expert_used; ++idx) {
+        auto exp_idx = ggml_view_1d(ctx, s->indices, 1, idx * sizeof(int32_t));
+        auto exp_w   = ggml_view_1d(ctx, s->weights_tensor, 1, idx * sizeof(float));
+
+        auto gate = ggml_mul_mat_id(ctx, s->w_gate, s->input, exp_idx);
+        auto up   = ggml_mul_mat_id(ctx, s->w_up,   s->input, exp_idx);
+        auto act  = ggml_mul(ctx, ggml_silu(ctx, gate), up);
+        auto down = ggml_mul_mat_id(ctx, s->w_down, act, exp_idx);
+
+        auto weighted = ggml_mul(ctx, down, exp_w);
+        moe_out = (moe_out == nullptr) ? weighted : ggml_add(ctx, moe_out, weighted);
+    }
+
+    s->output = moe_out;
+    s->graph = ggml_new_graph_custom(ctx, graph_cap, false);
+    ggml_build_forward_expand(s->graph, s->output);
+
+    s->scratch = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    if (!s->scratch) {
+        delete s;
+        return nullptr;
+    }
+
+    s->initialized = true;
+    return s;
+}
+
+extern "C" int wayra_qwen4_slot_forward(void * session_handle,
+                                       const float * input_data,
+                                       const int32_t * expert_indices,
+                                       const float * expert_weights,
+                                       float * output_data) {
+    if (!session_handle) return 1;
+    auto s = static_cast<qwen4::SlotSession *>(session_handle);
+    if (!s->initialized) return 1;
+
+    ggml_backend_tensor_set(s->input, input_data, 0, qwen4::hidden_dim * sizeof(float));
+    ggml_backend_tensor_set(s->indices, expert_indices, 0, qwen4::n_expert_used * sizeof(int32_t));
+    ggml_backend_tensor_set(s->weights_tensor, expert_weights, 0, qwen4::n_expert_used * sizeof(float));
+
+    if (ggml_backend_graph_compute(s->backend, s->graph) != GGML_STATUS_SUCCESS) {
+        return 2;
+    }
+
+    ggml_backend_tensor_get(s->output, output_data, 0, qwen4::hidden_dim * sizeof(float));
+    return 0;
+}
+
+extern "C" void wayra_qwen4_slot_free(void * session_handle) {
+    if (!session_handle) return;
+    auto s = static_cast<qwen4::SlotSession *>(session_handle);
+    if (s->scratch) ggml_backend_buffer_free(s->scratch);
+    if (s->ctx) ggml_free(s->ctx);
+    if (s->weight_buf) ggml_backend_buffer_free(s->weight_buf);
+    if (s->weights) ggml_free(s->weights);
+    if (s->backend) ggml_backend_free(s->backend);
+    delete s;
+}
