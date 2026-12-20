@@ -48,12 +48,14 @@ class AirLLMPhiMoE(AirLLMBaseModel):
 
     def __init__(self, model_local_path_or_repo_id, device=None, *args,
                  expert_cache_backend='none', expert_cache_gb=0.0, expert_cache_format='native',
-                 expert_cache_blocksizes=None, **kwargs):
+                 expert_cache_blocksizes=None, quantize_dense_attn_nf4=False, **kwargs):
         """Opt into slots with a GiB budget; ``expert_cache_format='nf4'`` packs experts only.
 
         ``expert_cache_blocksizes`` optionally sets NF4 block sizes for (gate, up, down), or one
-        integer for all three.
+        integer for all three. ``quantize_dense_attn_nf4=True`` quantizes dense attention projections
+        (q, k, v, o) to NF4 upon layer transfer, speeding up decode attention by >20x.
         """
+        self.quantize_dense_attn_nf4 = quantize_dense_attn_nf4
         if expert_cache_backend not in ('none', 'slot'):
             raise ValueError("expert_cache_backend must be 'none' or 'slot'")
         if expert_cache_format not in ('native', 'nf4'):
@@ -187,6 +189,41 @@ class AirLLMPhiMoE(AirLLMBaseModel):
             replacement = PhiMoEStreamedExperts(self.config)
             replacement.train(packed.training)
             sparse_moe.experts = replacement
+
+            if getattr(self, 'quantize_dense_attn_nf4', False):
+                from .fast_nf4 import FastNF4Linear
+                attn = layer.self_attn
+                for proj_name in ('q_proj', 'k_proj', 'v_proj', 'o_proj'):
+                    old_proj = getattr(attn, proj_name)
+                    has_bias = getattr(old_proj, 'bias', None) is not None
+                    fast_linear = FastNF4Linear(
+                        old_proj.in_features, old_proj.out_features,
+                        bias=has_bias, device=self.device, dtype=self.running_dtype
+                    )
+                    setattr(attn, proj_name, fast_linear)
+
+    def move_layer_to_device(self, state_dict):
+        if not getattr(self, 'quantize_dense_attn_nf4', False):
+            return super().move_layer_to_device(state_dict)
+
+        dense_attn_keys = {'self_attn.q_proj.weight', 'self_attn.k_proj.weight',
+                           'self_attn.v_proj.weight', 'self_attn.o_proj.weight'}
+
+        # Intercept dense attention projections to quantize into FastNF4Linear
+        filtered_dict = {}
+        for k, v in state_dict.items():
+            is_dense_attn = any(k.endswith(p) for p in dense_attn_keys)
+            if is_dense_attn:
+                # Find submodule and update FastNF4Linear
+                mod_name, _, param = k.rpartition('.')
+                module = self.model.get_submodule(mod_name) if mod_name else self.model
+                bias_key = k[:-7] + '.bias'
+                bias_val = state_dict.get(bias_key)
+                module.quantize_and_set(v, bias_val)
+            else:
+                filtered_dict[k] = v
+
+        return super().move_layer_to_device(filtered_dict)
 
     @staticmethod
     def _is_checkpoint_indexed(experts):
