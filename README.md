@@ -347,6 +347,51 @@ messages.append({"role": "assistant", "content": reply})
 This example is for the default (PyTorch) backend. On macOS (MLX), `generate()` takes the input ids positionally, ignores `streamer` and returns the decoded text — see the [macOS notebook](https://github.com/lyogavin/airllm/blob/main/air_llm/examples/run_on_macos.ipynb).
 
 
+### WayraLLM: local Muse Glimmer 1.5 chat (experimental)
+
+Run from the source tree on Linux with the Python dependencies installed,
+Jinja2, and a compatible llama.cpp HIP build (including `libllama` and GGML
+plugins in `build-hip/bin`). Rebuild the native library for this version.
+Use trusted GGUFs: the server renders the target's embedded chat template.
+
+```bash
+cd air_llm
+export LLAMA_CPP=/path/to/llama.cpp
+export LD_LIBRARY_PATH="$LLAMA_CPP/build-hip/bin:/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+bash airllm/csrc/build_muse.sh
+python -m airllm.server \
+  --muse-model /models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --muse-drafter /models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --muse-cpu-layers 48 --muse-prefill-batch 224
+```
+
+```bash
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"muse-glimmer-1.5-30b","messages":[{"role":"user","content":"What is 2+2?"}],"max_tokens":256,"stream":true}'
+```
+
+- Choose **one** backend per process (`--muse-model` or `--qwen4-trunk`).
+  `/v1/models` lists the loaded model. Set `WAYRA_API_KEY` for Bearer auth.
+  Omit `--muse-drafter` for ordinary greedy decoding without DFlash-2.
+- Text only, one generation at a time, no tools. `stream: false` returns JSON.
+  Only `to=user` text is returned. The generation budget includes hidden tokens
+  and framing, so a short limit can produce an empty response with `length`.
+  Use `--muse-effort low` (default) or `medium`, `high`, `xhigh`.
+  `--muse-direct` instead supplies the final-answer header; this changes the prompt.
+  The server discards malformed recipient headers. Streaming clients should
+  ignore SSE comments and treat an `error` event as failure, even after HTTP 200.
+  Socket inactivity is limited to 30 seconds; this is not a generation timeout.
+- The default prompt batch is 128. The optional 224 setting lets a 129–224
+  token prompt stream the CPU layers to the GPU once instead of processing
+  two batches. It uses extra VRAM and can change rounding. If memory is tight,
+  use 128 or increase `--muse-cpu-layers` (up to 52). The Python equivalent is
+  `WayraMuse(..., cpu_layers=48, prefill_batch=224)`. When calling `decode`
+  directly, chunk by `engine.prefill_batch` (legacy `MAX_BATCH` remains 128).
+- Cancellation resets the sequence on the next request. A native graph failure
+  instead requires reopening the engine or restarting the server: cached plans
+  and partially written KV state may no longer be safe to reuse.
+
 ## Example Python Notebook
 
 Example colabs here:

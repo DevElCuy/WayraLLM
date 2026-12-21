@@ -1,4 +1,4 @@
-"""Zero-dependency OpenAI-compatible HTTP server for WayraLLM local inference."""
+"""OpenAI-compatible HTTP server for WayraLLM local inference."""
 import argparse
 import codecs
 from dataclasses import dataclass
@@ -10,7 +10,7 @@ from pathlib import Path
 from socketserver import ThreadingMixIn
 import threading
 import time
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -18,7 +18,16 @@ import numpy as np
 
 
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
-    daemon_threads = True
+    # Drain active requests before the CLI frees native model and vocab handles.
+    daemon_threads = False
+
+    def __init__(self, *args, **kwargs):
+        self.stopping = threading.Event()
+        super().__init__(*args, **kwargs)
+
+    def server_close(self):
+        self.stopping.set()
+        super().server_close()
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -40,6 +49,26 @@ class ChatStreamSession:
     chunks: Iterator[str]
     completion_tokens: int = 0
     finish_reason: str = "stop"
+    on_progress: Optional[Callable[[], None]] = None
+
+
+def _extract_content(raw_content: Any) -> str:
+    if isinstance(raw_content, str):
+        return raw_content
+    if isinstance(raw_content, list):
+        parts = []
+        for item in raw_content:
+            if not isinstance(item, dict):
+                raise ValueError("message content parts must be objects")
+            ptype = item.get("type", "")
+            if ptype in ("text", "input_text", "output_text"):
+                parts.append(str(item.get("text", "")))
+            else:
+                raise ValueError(f"unsupported content modality for text-only backend: {ptype!r}")
+        return "".join(parts)
+    if raw_content is None:
+        return ""
+    raise ValueError("message content must be a string or list of text parts")
 
 
 class Qwen4ChatBackend:
@@ -111,25 +140,6 @@ class Qwen4ChatBackend:
         inst._owns_engine = True
         return inst
 
-    @staticmethod
-    def _extract_content(raw_content: Any) -> str:
-        if isinstance(raw_content, str):
-            return raw_content
-        if isinstance(raw_content, list):
-            parts = []
-            for item in raw_content:
-                if not isinstance(item, dict):
-                    raise ValueError("message content parts must be objects")
-                ptype = item.get("type", "")
-                if ptype in ("text", "input_text", "output_text"):
-                    parts.append(str(item.get("text", "")))
-                else:
-                    raise ValueError(f"unsupported content modality for text-only Qwen4 backend: {ptype!r}")
-            return "".join(parts)
-        if raw_content is None:
-            return ""
-        raise ValueError("message content must be a string or list of text parts")
-
     def encode_messages(self, messages: List[Dict[str, Any]]) -> List[int]:
         """Encode OpenAI chat messages into Qwen4 ChatML token IDs.
 
@@ -147,7 +157,7 @@ class Qwen4ChatBackend:
             role = str(msg.get("role", "")).strip()
             if role not in self.VALID_ROLES:
                 raise ValueError(f"unsupported message role: {role!r}")
-            content = self._extract_content(msg.get("content", ""))
+            content = _extract_content(msg.get("content", ""))
             ids.extend(self.tokenizer.encode(f"<|im_start|>{role}\n", add_special=False, parse_special=True))
             if content:
                 ids.extend(self.tokenizer.encode(content, add_special=False, parse_special=False))
@@ -209,16 +219,89 @@ class Qwen4ChatBackend:
             self.tokenizer.close()
 
 
+class MuseChatBackend:
+    """One Muse Glimmer 1.5 text session, serialized by the HTTP handler."""
+
+    model_name = 'muse-glimmer-1.5-30b'
+
+    def __init__(self, engine, tokenizer, *, n_draft=3, reasoning_effort='low', direct=False):
+        if not 0 <= n_draft <= 15:
+            raise ValueError('Muse draft length must be 0..15')
+        if reasoning_effort not in ('low', 'medium', 'high', 'xhigh'):
+            raise ValueError('Unsupported Muse reasoning effort')
+        self.engine = engine
+        self.tokenizer = tokenizer
+        self.n_draft = n_draft
+        self.effort = reasoning_effort
+        self.direct = direct
+        self._owns_resources = False
+
+    @classmethod
+    def from_gguf(cls, model, *, drafter=None, n_ctx=2048, threads=6, cpu_layers=48,
+                  prefill_batch=128, **options):
+        from .muse_chat import MuseTokenizer
+        from .muse_native import WayraMuse
+
+        tok = MuseTokenizer(model)
+        engine = None
+        try:
+            engine = WayraMuse(model, drafter, n_ctx=n_ctx, threads=threads,
+                               cpu_layers=cpu_layers, prefill_batch=prefill_batch)
+            backend = cls(engine, tok, **options)
+            backend._owns_resources = True
+            return backend
+        except Exception:
+            if engine is not None:
+                engine.close()
+            tok.close()
+            raise
+
+    def open_chat_session(self, messages, max_tokens=128):
+        from .muse_chat import visible_text
+
+        if not isinstance(messages, list) or not messages:
+            raise ValueError('`messages` must be a non-empty list')
+        clean = []
+        for msg in messages:
+            if not isinstance(msg, dict) or msg.get('role') not in ('system', 'developer', 'user', 'assistant'):
+                raise ValueError('Muse supports only system, developer, user and assistant text')
+            if msg.get('tool_calls') or 'content' not in msg:
+                raise ValueError('Expected message content without tool calls')
+            content = _extract_content(msg['content'])
+            clean.append({'role': msg['role'], 'content': content})
+        ids = self.tokenizer.encode_chat(clean, self.effort, self.direct)
+        # Unlike MTP, Muse clamps the final draft to the remaining budget.
+        budget = min(max_tokens, self.engine.n_ctx - len(ids))
+        if budget < 1:
+            raise ValueError('No room for generation in the Muse context window')
+        session = ChatStreamSession(prompt_tokens=len(ids), chunks=iter(()))
+        tokens = self.engine.generate_stream(ids, budget, n_draft=self.n_draft,
+                                             eos_ids=self.tokenizer.eog_ids)
+        session.chunks = visible_text(self.tokenizer, tokens, session, self.direct)
+        return session
+
+    def close(self):
+        if self._owns_resources:
+            self.engine.close()
+            self.tokenizer.close()
+            self._owns_resources = False
+
+
+class _ClientDisconnected(Exception):
+    """The SSE transport is gone; no error event can be sent."""
+
+
 class WayraOpenAIHandler(BaseHTTPRequestHandler):
     """Handles `/v1/models` and `/v1/chat/completions` (streaming & non-streaming)."""
 
-    # Bound model backend: `Qwen4ChatBackend` (`open_chat_session`), or any object exposing
+    # Bound backend: Qwen4ChatBackend, MuseChatBackend, or an object exposing
     # `stream_chat(prompt, max_tokens=...)` / `generate_stream(prompt, max_tokens=...)` / callable.
     model_instance: Any = None
     model_name: str = "qwen4-35b-a3b"
     api_key: Optional[str] = None
     cors_origin: Optional[str] = None
     _infer_lock = threading.Lock()
+    timeout = 30  # socket inactivity, not a limit on the duration of inference
 
     def _write_cors_headers(self):
         if self.cors_origin:
@@ -301,7 +384,7 @@ class WayraOpenAIHandler(BaseHTTPRequestHandler):
             if not isinstance(msg, dict):
                 raise ValueError("each entry in `messages` must be an object")
             role = msg.get("role", "user")
-            content = Qwen4ChatBackend._extract_content(msg.get("content", ""))
+            content = _extract_content(msg.get("content", ""))
             prompt_parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
         prompt_parts.append("<|im_start|>assistant\n")
         return "".join(prompt_parts)
@@ -334,6 +417,26 @@ class WayraOpenAIHandler(BaseHTTPRequestHandler):
 
         session.chunks = _wrap()
         return session
+
+    def _check_stopping(self):
+        stopping = getattr(self.server, "stopping", None)
+        if stopping is not None and stopping.is_set():
+            raise RuntimeError("Server shutting down")
+
+    def _consume(self, session, emit):
+        # Closing under the same lock prevents cancellation cleanup (including
+        # native stats) racing with the next request's reset.
+        with self._infer_lock:
+            try:
+                self._check_stopping()
+                for piece in session.chunks:
+                    self._check_stopping()
+                    if piece:
+                        emit(piece)
+            finally:
+                close = getattr(session.chunks, "close", None)
+                if close is not None:
+                    close()
 
     def do_POST(self):
         if not self._check_auth():
@@ -379,6 +482,9 @@ class WayraOpenAIHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if isinstance(self.model_instance, MuseChatBackend) and (req.get("tools") or req.get("functions")):
+            self._send_error_json(400, "Muse currently supports text chat without tools")
+            return
         messages = req.get("messages")
         stream = bool(req.get("stream", False))
         raw_max_tokens = req.get("max_tokens", req.get("max_completion_tokens", 128))
@@ -396,19 +502,24 @@ class WayraOpenAIHandler(BaseHTTPRequestHandler):
         except ValueError as e:
             self._send_error_json(400, str(e))
             return
+        except Exception:
+            self._send_error_json(500, "Cannot start inference", err_type="server_error")
+            return
 
         request_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
 
         if not stream:
+            if isinstance(session, ChatStreamSession):
+                session.on_progress = self._check_stopping
+            pieces = []
             try:
-                with self._infer_lock:
-                    pieces = list(session.chunks)
+                self._consume(session, pieces.append)
             except ValueError as e:
                 self._send_error_json(400, str(e))
                 return
-            except Exception as e:
-                self._send_error_json(500, f"Inference failed: {e}", err_type="server_error")
+            except Exception:
+                self._send_error_json(500, "Inference failed", err_type="server_error")
                 return
 
             response_text = "".join(pieces)
@@ -442,62 +553,60 @@ class WayraOpenAIHandler(BaseHTTPRequestHandler):
         self._write_cors_headers()
         self.end_headers()
 
-        def _write_sse(payload: Any):
-            line = f"data: {payload}\n\n" if isinstance(payload, str) else f"data: {json.dumps(payload)}\n\n"
-            self.wfile.write(line.encode("utf-8"))
-            self.wfile.flush()
+        def write(data):
+            try:
+                self.wfile.write(data)
+                self.wfile.flush()
+            except OSError as exc:
+                raise _ClientDisconnected from exc
+
+        def event(payload):
+            write(f"data: {json.dumps(payload)}\n\n".encode())
+
+        def chunk(delta, finish=None):
+            event({
+                "id": request_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_req,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            })
+
+        # A hidden-only span may not yield any text. SSE comments let us
+        # detect disconnects without serializing private content or token IDs.
+        last_ping = time.monotonic()
+
+        def progress():
+            nonlocal last_ping
+            self._check_stopping()
+            now = time.monotonic()
+            if now - last_ping >= 5:
+                write(b": keep-alive\n\n")
+                last_ping = now
 
         try:
-            _write_sse({
-                "id": request_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model_req,
-                "choices": [{
-                    "index": 0,
-                    "delta": {"role": "assistant"},
-                    "finish_reason": None,
-                }],
-            })
-
-            with self._infer_lock:
-                for piece in session.chunks:
-                    if not piece:
-                        continue
-                    _write_sse({
-                        "id": request_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_req,
-                        "choices": [{
-                            "index": 0,
-                            "delta": {"content": piece},
-                            "finish_reason": None,
-                        }],
-                    })
-
-            _write_sse({
-                "id": request_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model_req,
-                "choices": [{
-                    "index": 0,
-                    "delta": {},
-                    "finish_reason": session.finish_reason,
-                }],
-            })
-            _write_sse("[DONE]")
-        except (BrokenPipeError, ConnectionResetError):
-            # Client disconnected mid-stream; closing `session.chunks` aborts native generation.
-            close_fn = getattr(session.chunks, "close", None)
-            if callable(close_fn):
-                close_fn()
+            chunk({"role": "assistant"})
+            if isinstance(session, ChatStreamSession):
+                session.on_progress = progress
+            try:
+                self._consume(session, lambda piece: chunk({"content": piece}))
+            except _ClientDisconnected:
+                raise
+            except Exception:
+                # HTTP 200 is already on the wire. Never emit a successful
+                # finish reason or expose exception details after a failure.
+                event({"error": {"message": "Inference failed", "type": "server_error",
+                                 "code": "inference_failed"}})
+            else:
+                chunk({}, session.finish_reason)
+            write(b"data: [DONE]\n\n")
+        except _ClientDisconnected:
+            self.close_connection = True
 
 
 def make_handler(
     model_instance: Any = None,
-    model_name: str = "qwen4-35b-a3b",
+    model_name: Optional[str] = None,
     *,
     api_key: Optional[str] = None,
     cors_origin: Optional[str] = None,
@@ -507,7 +616,7 @@ def make_handler(
         pass
 
     BoundHandler.model_instance = model_instance
-    BoundHandler.model_name = model_name
+    BoundHandler.model_name = model_name or getattr(model_instance, "model_name", "qwen4-35b-a3b")
     BoundHandler.api_key = api_key
     BoundHandler.cors_origin = cors_origin
     BoundHandler._infer_lock = threading.Lock()
@@ -519,7 +628,7 @@ def create_server(
     port: int = 8080,
     host: str = "127.0.0.1",
     model_instance: Any = None,
-    model_name: str = "qwen4-35b-a3b",
+    model_name: Optional[str] = None,
     api_key: Optional[str] = None,
     cors_origin: Optional[str] = None,
     allow_unauthenticated_remote: bool = False,
@@ -543,7 +652,7 @@ def run_server(
     port: int = 8080,
     host: str = "127.0.0.1",
     model_instance: Any = None,
-    model_name: str = "qwen4-35b-a3b",
+    model_name: Optional[str] = None,
     *,
     api_key: Optional[str] = None,
     cors_origin: Optional[str] = None,
@@ -559,7 +668,7 @@ def run_server(
         allow_unauthenticated_remote=allow_unauthenticated_remote,
     )
     actual_host, actual_port = httpd.server_address[:2]
-    print(f"WayraLLM OpenAI server listening on http://{actual_host}:{actual_port} (model={model_name})")
+    print(f"WayraLLM OpenAI server listening on http://{actual_host}:{actual_port} (model={httpd.RequestHandlerClass.model_name})")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -569,14 +678,22 @@ def run_server(
 
 
 def _main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="WayraLLM local OpenAI-compatible server for Qwen4-35B-A3B.")
-    parser.add_argument("--qwen4-trunk", required=True, help="Path to Qwen4 trunk GGUF (-00001-of-00002.gguf)")
+    parser = argparse.ArgumentParser(description="WayraLLM local OpenAI-compatible text server.")
+    model = parser.add_mutually_exclusive_group(required=True)
+    model.add_argument("--muse-model", help="Muse Glimmer 1.5 target GGUF")
+    parser.add_argument("--muse-drafter", help="Matching Muse 1.5 DFlash-2 GGUF (optional)")
+    parser.add_argument("--muse-cpu-layers", type=int, help="Muse CPU layers (default: 48)")
+    parser.add_argument("--muse-prefill-batch", type=int, choices=range(128, 225), metavar="128..224",
+                        help="Muse prompt batch (default: 128; larger batches use more VRAM)")
+    parser.add_argument("--muse-direct", action="store_true", help="Prefill the assistant-to-user header")
+    parser.add_argument("--muse-effort", choices=('low', 'medium', 'high', 'xhigh'))
+    model.add_argument("--qwen4-trunk", help="Path to Qwen4 trunk GGUF (-00001-of-00002.gguf)")
     parser.add_argument("--qwen4-ple", default=None, help="Optional path to Qwen4 PLE shard (-00002-of-00002.gguf)")
-    parser.add_argument("--model-name", default="qwen4-35b-a3b", help="Model ID exposed on /v1/models")
+    parser.add_argument("--model-name", help="Model ID exposed on /v1/models")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
-    parser.add_argument("--n-ctx", type=int, default=2048, help="Context size 1..2048 (default: 2048)")
-    parser.add_argument("--threads", type=int, default=6, help="CPU MoE worker threads (default: 6)")
+    parser.add_argument("--n-ctx", type=int, default=2048, help="Context size (default: 2048)")
+    parser.add_argument("--threads", type=int, default=6, help="CPU worker threads (default: 6)")
     parser.add_argument("--hot-mib", type=int, default=0, help="VRAM hot-expert budget in MiB (default: 0)")
     parser.add_argument("--hot-counts", default=None, help="Path to .npy [41, 256] expert count table for --hot-mib")
     parser.add_argument(
@@ -585,20 +702,33 @@ def _main(argv: Optional[List[str]] = None) -> int:
         default=0,
         help="Decode steps between online GPU hot-expert bank refreshes (0=static, e.g. 32 for long answers)",
     )
-    parser.add_argument("--n-draft", type=int, default=1, help="MTP draft tokens 0..3 (default: 1)")
+    parser.add_argument("--n-draft", type=int, help="Qwen4 MTP 0..3 (default 1); Muse DFlash-2 0..15 (default 3)")
     parser.add_argument("--api-key", default=None, help="Bearer API key (or set WAYRA_API_KEY)")
     args = parser.parse_args(argv)
 
-    backend = Qwen4ChatBackend.from_gguf(
-        args.qwen4_trunk,
-        ple=args.qwen4_ple,
-        n_ctx=args.n_ctx,
-        threads=args.threads,
-        hot_mib=args.hot_mib,
-        hot_counts=args.hot_counts,
-        hot_adapt_interval=args.hot_adapt_interval,
-        n_draft=args.n_draft,
-    )
+    if args.muse_model is not None:
+        if args.n_draft is not None and not 0 <= args.n_draft <= 15:
+            parser.error("Muse --n-draft must be 0..15")
+        if args.qwen4_ple or args.hot_mib or args.hot_counts or args.hot_adapt_interval:
+            parser.error("Qwen4 expert options cannot be used with Muse")
+        if args.muse_drafter == "":
+            parser.error("--muse-drafter requires a non-empty path")
+        backend = MuseChatBackend.from_gguf(
+            args.muse_model, drafter=args.muse_drafter, n_ctx=args.n_ctx, threads=args.threads,
+            cpu_layers=48 if args.muse_cpu_layers is None else args.muse_cpu_layers,
+            n_draft=3 if args.n_draft is None else args.n_draft,
+            prefill_batch=args.muse_prefill_batch or 128, reasoning_effort=args.muse_effort or 'low',
+            direct=args.muse_direct,
+        )
+    else:
+        if (args.muse_drafter or args.muse_cpu_layers is not None or args.muse_prefill_batch
+                or args.muse_direct or args.muse_effort):
+            parser.error("Muse options require --muse-model")
+        backend = Qwen4ChatBackend.from_gguf(
+            args.qwen4_trunk, ple=args.qwen4_ple, n_ctx=args.n_ctx, threads=args.threads,
+            hot_mib=args.hot_mib, hot_counts=args.hot_counts, hot_adapt_interval=args.hot_adapt_interval,
+            n_draft=1 if args.n_draft is None else args.n_draft,
+        )
     try:
         run_server(
             port=args.port,

@@ -8,12 +8,13 @@
 // Prompt batches take another path: the GPU also evaluates the CPU layers, with their weights copied into a small
 // staging area one part of a layer at a time.
 //
-// Limits: one sequence, text only, batches of at most 128 tokens.
+// Limits: one sequence, text only, batches of at most 224 tokens.
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "gguf.h"
+#include "llama.h"
 
 #include <algorithm>
 #include <atomic>
@@ -37,7 +38,7 @@
 namespace wmg {
 
 constexpr int64_t N = 6656, NFF = 19968, HEAD = 128, NHEAD = 32, NKV = 2, VOCAB = 202048, NLAYER = 52;
-constexpr int64_t WINDOW = 2048, TMAX = 128, RING = WINDOW + TMAX;
+constexpr int64_t WINDOW = 2048, TMAX = 224;
 constexpr int64_t DLAYER = 5, DKV = 8, NTAP = 5, GROUP = 16, NGROUP = N / GROUP, RANK = 256, TOPK = 16, DMAX = 16;
 constexpr int     STREAM_MIN = 24;      // below this many tokens the CPU is faster than copying its layers to the GPU
 constexpr int     TAPS[NTAP] = {2, 14, 26, 38, 50};
@@ -56,13 +57,19 @@ struct File {
     uint8_t * base = nullptr;
     size_t size = 0;
 
-    explicit File(const char * path) {
+    // Delegate so ~File also runs on a partial load (including mmap failure).
+    File() = default;
+    explicit File(const char * path) : File() {
         gguf_init_params p{true, &meta};
         g = gguf_init_from_file(path, p);
         if (!g) fail(std::string("cannot read ") + path);
         const int fd = open(path, O_RDONLY);
         struct stat st{};
-        if (fd < 0 || fstat(fd, &st)) fail(std::string("cannot open ") + path);
+        if (fd < 0) fail(std::string("cannot open ") + path);
+        if (fstat(fd, &st)) {
+            close(fd);
+            fail(std::string("cannot stat ") + path);
+        }
         size = st.st_size;
         void * m = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
         close(fd);
@@ -231,7 +238,7 @@ struct Engine {
     ggml_gallocr_t galloc = nullptr, calloc_ = nullptr;
     size_t gsize = 0, csize = 0;
     std::map<std::string, ggml_tensor *> w, cw, dw;
-    int n_cpu, n_ctx;
+    int n_cpu, n_ctx, batch_cap;
     int64_t ring;                      // cells of the sliding caches
     bool fast, has_draft;
 
@@ -247,13 +254,27 @@ struct Engine {
     std::map<std::tuple<int, int, int, int64_t, int64_t>, std::unique_ptr<Plan>> plans;
     int64_t n_past = 0, last = 0;
     Stats st;
+    // Once graph setup or execution has started, an exception can invalidate
+    // scratch pointers or leave partial KV writes. Reset alone is not recovery.
+    bool needs_reopen = false;
 
-    Engine(const char * model, const char * drafter, const char * plugins, int ctx, int threads, int cpu_layers, bool fast_)
-        : n_cpu(cpu_layers), n_ctx(ctx), fast(fast_), has_draft(drafter && *drafter) {
+    // Finish constructing the owner before acquiring resources. If loading,
+    // allocation or graph reservation throws, ~Engine releases the partial set.
+    Engine() = default;
+    Engine(const char * model, const char * drafter, const char * plugins, int ctx, int threads, int cpu_layers, bool fast_, int batch = 128)
+        : Engine() {
+        n_cpu = cpu_layers;
+        n_ctx = ctx;
+        batch_cap = batch;
+        fast = fast_;
+        has_draft = drafter && *drafter;
         if (ctx < 1 || ctx > 131072) fail("context must be 1..131072");
         if (cpu_layers < 1 || cpu_layers > NLAYER) fail("CPU layers must be 1..52");
         if (threads < 1 || threads > 64) fail("bad thread count");
-        ring = std::min<int64_t>(pad(n_ctx + TMAX), RING);
+        if (batch_cap < 128 || batch_cap > TMAX) fail("prefill batch must be 128..224");
+        // A batch writes all its rows before attention. Preserve the entire
+        // previous window even if every candidate is subsequently rejected.
+        ring = std::min<int64_t>(pad(n_ctx + batch_cap), WINDOW + batch_cap);
         ggml_backend_load_all_from_path(plugins);
         ggml_cpu_init();
         f = std::make_unique<File>(model);
@@ -271,6 +292,7 @@ struct Engine {
         make_state();
         galloc  = ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu));
         calloc_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu));
+        if (!galloc || !calloc_) fail("cannot create graph allocators");
         reserve();
         reset();
     }
@@ -357,11 +379,11 @@ struct Engine {
     }
 
     void side(Side & s, ggml_context * c, int l0, int l1) {
-        s.pos  = ggml_new_tensor_1d(c, GGML_TYPE_I32, TMAX);
-        s.ring = ggml_new_tensor_1d(c, GGML_TYPE_I32, TMAX);
-        s.cell = ggml_new_tensor_1d(c, GGML_TYPE_I32, TMAX);
-        s.mask_ring = ggml_new_tensor_1d(c, GGML_TYPE_F16, ring * TMAX);
-        s.mask_full = ggml_new_tensor_1d(c, GGML_TYPE_F16, pad(n_ctx) * TMAX);
+        s.pos  = ggml_new_tensor_1d(c, GGML_TYPE_I32, batch_cap);
+        s.ring = ggml_new_tensor_1d(c, GGML_TYPE_I32, batch_cap);
+        s.cell = ggml_new_tensor_1d(c, GGML_TYPE_I32, batch_cap);
+        s.mask_ring = ggml_new_tensor_1d(c, GGML_TYPE_F16, ring * batch_cap);
+        s.mask_full = ggml_new_tensor_1d(c, GGML_TYPE_F16, pad(n_ctx) * batch_cap);
         for (int l = l0; l < l1; ++l) for (auto ** t : {&s.k[l], &s.v[l]})
             *t = ggml_new_tensor_2d(c, GGML_TYPE_F16, HEAD * NKV, sliding(l) ? ring : pad(n_ctx));
     }
@@ -397,17 +419,17 @@ struct Engine {
         cctx = ggml_init({ggml_tensor_overhead() * 256, nullptr, true});
         side(H, cctx, 0, n_cpu);
         side(G, gctx, n_cpu, NLAYER);
-        h_in  = ggml_new_tensor_2d(cctx, F, N, TMAX);
-        h_out = ggml_new_tensor_2d(cctx, F, N, TMAX);
-        h_tap = ggml_new_tensor_3d(cctx, F, N, TMAX, NTAP);
-        g_in = ggml_new_tensor_2d(gctx, F, N, TMAX);
+        h_in  = ggml_new_tensor_2d(cctx, F, N, batch_cap);
+        h_out = ggml_new_tensor_2d(cctx, F, N, batch_cap);
+        h_tap = ggml_new_tensor_3d(cctx, F, N, batch_cap, NTAP);
+        g_in = ggml_new_tensor_2d(gctx, F, N, batch_cap);
         stage = ggml_new_tensor_1d(gctx, GGML_TYPE_I8, stage_layout(false));
-        s_act = ggml_new_tensor_2d(gctx, F, NFF, TMAX);
+        s_act = ggml_new_tensor_2d(gctx, F, NFF, batch_cap);
         for (auto ** t : {&s_k, &s_v}) *t = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, HEAD * NKV, std::max(ring, pad(n_ctx)));
-        ids  = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, TMAX);
+        ids  = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, batch_cap);
         logits = ggml_new_tensor_2d(gctx, F, VOCAB, DMAX);
         if (has_draft) {
-            feat   = ggml_new_tensor_3d(gctx, F, N, TMAX, NTAP);
+            feat   = ggml_new_tensor_3d(gctx, F, N, batch_cap, NTAP);
             d_emb  = ggml_new_tensor_2d(gctx, F, N, DMAX);
             d_pos  = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, DMAX);
             d_cell = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, DMAX);
@@ -624,7 +646,10 @@ struct Engine {
     void reserve() {      // size the scratch buffers for the largest shapes before any graph that is kept
         const int64_t r = ring, full = pad(n_ctx);
         for (int round = 0; round < 2; ++round) {
-            decode_plan(TMAX, 1, true, r, full);
+            decode_plan(batch_cap, 1, true, r, full);
+            // The streamed prefill does not reserve CPU graph memory. Include
+            // the largest non-streamed tail, not just the verification width.
+            decode_plan(STREAM_MIN - 1, DMAX, true, r, full);
             decode_plan(DMAX, DMAX, true, r, full);
             if (has_draft) draft_plan(DMAX, r);
             plans.clear();
@@ -686,13 +711,14 @@ struct Engine {
 
     // appends n tokens; greedy ids (and logits) of the last `rows` positions
     void decode(const int32_t * tok, int n, int rows, int32_t * out, float * lg) {
-        if (n < 1 || n > TMAX || rows < 0 || rows > std::min<int>(n, DMAX) || (rows && !out)) fail("bad batch");
+        if (n < 1 || n > batch_cap || rows < 0 || rows > std::min<int>(n, DMAX) || (rows && !out)) fail("bad batch");
         if (n_past + n > n_ctx) fail("context is full");
         const int64_t p0 = n_past;
         std::vector<float> e(N * n);
         embed(tok, n, e.data());
 
         const int64_t nring = std::min(pad(p0 + n), ring), nfull = std::min(pad(p0 + n), pad(n_ctx));
+        needs_reopen = true;
         auto & p = decode_plan(n, rows, lg != nullptr, nring, nfull);
         std::vector<int32_t> pos(n), rc(n), fc(n);
         for (int i = 0; i < n; ++i) {
@@ -727,6 +753,7 @@ struct Engine {
         ++st.passes; st.tokens += n;
         n_past += n; last = n;
         prune(nring, nfull);
+        needs_reopen = false;
     }
     void rollback(int64_t n) {
         if (n < 0 || n > last) fail("can only roll back tokens of the last batch");
@@ -743,6 +770,7 @@ struct Engine {
         tok[0] = anchor;
         std::vector<float> e(N * n);
         embed(tok.data(), n, e.data());
+        needs_reopen = true;
         auto & p = draft_plan(n, nring);
         for (int64_t i = 0; i < n; ++i) { pos[i] = p0 + i; cell[i] = (p0 + i) % ring; dring_pos[cell[i]] = p0 + i; }
         std::vector<ggml_fp16_t> m;
@@ -780,6 +808,7 @@ struct Engine {
             out[made++] = from = cand[i][best];
         }
         st.draft += since(t0); ++st.drafts;
+        needs_reopen = false;
         return made;
     }
     void prune(int64_t nring, int64_t nfull) {      // drop graphs of outgrown cache sizes and of prefill batches
@@ -796,21 +825,47 @@ struct Engine {
 static thread_local std::string g_err;
 #define GUARD(bad, ...) try { __VA_ARGS__ } catch (const std::exception & e) { g_err = e.what(); return bad; }
 
+static wmg::Engine & session(void * h) {
+    if (!h) wmg::fail("session is closed");
+    auto & e = *static_cast<wmg::Engine *>(h);
+    if (e.needs_reopen) wmg::fail("graph failed; close and reopen the session");
+    return e;
+}
+
 extern "C" {
 const char * wmg_error() { return g_err.c_str(); }
 void * wmg_open(const char * model, const char * drafter, const char * plugins, int n_ctx, int threads, int cpu_layers, int fast) {
     GUARD(nullptr, return new wmg::Engine(model, drafter, plugins, n_ctx, threads, cpu_layers, fast != 0);)
 }
-void wmg_close(void * h) { delete static_cast<wmg::Engine *>(h); }
-int wmg_reset(void * h) { GUARD(1, static_cast<wmg::Engine *>(h)->reset(); return 0;) }
-int wmg_decode(void * h, const int32_t * tok, int n, int rows, int32_t * ids, float * logits) {
-    GUARD(1, static_cast<wmg::Engine *>(h)->decode(tok, n, rows, ids, logits); return 0;)
+// Keep wmg_open and its original 128-token batch limit for existing callers.
+void * wmg_open_batch(const char * model, const char * drafter, const char * plugins, int n_ctx, int threads,
+                      int cpu_layers, int fast, int batch) {
+    GUARD(nullptr, return new wmg::Engine(model, drafter, plugins, n_ctx, threads, cpu_layers, fast != 0, batch);)
 }
-int wmg_rollback(void * h, int n) { GUARD(1, static_cast<wmg::Engine *>(h)->rollback(n); return 0;) }
+// Keep the version-dependent model params struct on the C++ side. The
+// returned vocab-only model is owned by the caller (llama_model_free).
+llama_model * wmg_vocab_open(const char * path) {
+    GUARD(nullptr,
+        auto params = llama_model_default_params();
+        params.vocab_only = true;
+        params.n_gpu_layers = 0;
+        auto * model = llama_model_load_from_file(path, params);
+        if (!model) wmg::fail("cannot load Muse vocabulary");
+        return model;
+    )
+}
+void wmg_close(void * h) { delete static_cast<wmg::Engine *>(h); }
+int wmg_reset(void * h) { GUARD(1, session(h).reset(); return 0;) }
+int wmg_decode(void * h, const int32_t * tok, int n, int rows, int32_t * ids, float * logits) {
+    GUARD(1, session(h).decode(tok, n, rows, ids, logits); return 0;)
+}
+int wmg_rollback(void * h, int n) { GUARD(1, session(h).rollback(n); return 0;) }
 int wmg_draft(void * h, int32_t anchor, int k, float p_min, int32_t * out) {
-    GUARD(-1, return static_cast<wmg::Engine *>(h)->draft(anchor, k, p_min, out);)
+    GUARD(-1, return session(h).draft(anchor, k, p_min, out);)
 }
 void wmg_stats(void * h, double * out) {
+    if (!out) return;
+    if (!h) { std::fill_n(out, 7, 0.0); return; }
     const auto & s = static_cast<wmg::Engine *>(h)->st;
     const double v[] = {s.cpu, s.gpu, s.draft, double(s.passes), double(s.tokens), double(s.drafts), s.stream};
     std::copy(std::begin(v), std::end(v), out);

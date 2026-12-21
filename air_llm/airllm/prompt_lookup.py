@@ -2,7 +2,7 @@
 
 Implements n-gram pattern matching over prompt and generated token history.
 Proposes continuation tokens following the most recent match of the current suffix.
-Zero neural network compute overhead (<0.1 ms latency).
+The suffix search runs on the CPU without a neural forward pass.
 """
 from typing import List, Optional, Sequence
 

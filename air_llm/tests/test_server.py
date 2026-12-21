@@ -221,3 +221,203 @@ def test_qwen4_backend_real_tokenizer_and_http_streaming():
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+class MuseVocab:
+    eog_ids = (99,)
+    controls = {1: '<|start|>', 2: '<|message|>', 3: '<|eom|>'}
+
+    def token_bytes(self, tid):
+        return {4: b' to=self', 5: b'hidden', 6: b'assistant to=user',
+                7: b'\xc3', 8: b'\xb1', 9: b'!'}[tid]
+
+    def encode_chat(self, messages, effort, direct):
+        assert messages == [{'role': 'user', 'content': 'Hi'}]
+        return [10, 11, 12]
+
+
+class MuseReplay:
+    n_ctx = 14
+
+    def generate_stream(self, prompt, budget, *, n_draft, eos_ids):
+        assert prompt == [10, 11, 12] and budget <= 11
+        assert n_draft == 3 and eos_ids == (99,)
+        self.closed = False
+        try:
+            yield from [4, 2, 5, 3, 1, 6, 2, 7, 8, 9, 99][:budget]
+        finally:
+            self.closed = True
+
+
+def test_muse_http_and_streaming():
+    from airllm.server import MuseChatBackend
+
+    engine = MuseReplay()
+    backend = MuseChatBackend(engine, MuseVocab())
+    messages = [{'role': 'user', 'content': [{'type': 'text', 'text': 'Hi'}]}]
+    httpd = create_server(port=0, model_instance=backend)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f'http://127.0.0.1:{httpd.server_port}/v1/'
+    try:
+        model = json.loads(_http_request(url + 'models')[2])['data'][0]['id']
+        assert model == 'muse-glimmer-1.5-30b'
+        data = {'model': model, 'messages': messages}
+        endpoint = url + 'chat/completions'
+        status, _, raw = _http_request(endpoint, data=data)
+        assert status == 200
+        reply = json.loads(raw)
+        assert reply['choices'][0]['message']['content'] == 'ñ!'
+        assert reply['choices'][0]['finish_reason'] == 'stop'
+        assert reply['usage'] == {'prompt_tokens': 3, 'completion_tokens': 10, 'total_tokens': 13}
+        status, _, raw = _http_request(endpoint, data=dict(data, stream=True, max_tokens=9))
+        assert status == 200 and 'hidden' not in raw
+        events = [ln[6:] for ln in raw.splitlines() if ln.startswith('data: ')]
+        assert events.pop() == '[DONE]'
+        chunks = [json.loads(line)['choices'][0] for line in events]
+        assert ''.join(c['delta'].get('content', '') for c in chunks) == 'ñ'
+        assert chunks[-1]['finish_reason'] == 'length'
+        session = backend.open_chat_session(messages)
+        assert next(session.chunks) == 'ñ' and not engine.closed
+        session.chunks.close()
+        assert engine.closed
+        engine.n_ctx = 3
+        assert _http_request(endpoint, data=data)[0] == 400
+        for invalid in ([], [{'role': 'tool', 'content': 'Hi'}],
+                        [{'role': 'user', 'content': [{'type': 'image_url'}]}]):
+            assert _http_request(endpoint, data={'messages': invalid})[0] == 400
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_muse_cli(monkeypatch):
+    from airllm import server
+
+    opened = {}
+
+    class Stub:
+        def close(self):
+            opened['closed'] = True
+
+    def load(path, **kw):
+        opened.update(kw, path=path)
+        return Stub()
+
+    monkeypatch.setattr(server.MuseChatBackend, 'from_gguf', load)
+    monkeypatch.setattr(server, 'run_server', lambda **kw: None)
+    server._main(['--muse-model', 'target', '--muse-drafter', 'draft', '--muse-prefill-batch', '224'])
+    assert opened['path'] == 'target' and opened['drafter'] == 'draft'
+    assert opened['prefill_batch'] == 224 and opened['n_draft'] == 3 and opened['closed']
+    with pytest.raises(SystemExit):
+        server._main(['--muse-model', 'target', '--qwen4-trunk', 'wrong'])
+
+
+@pytest.mark.parametrize('ids, direct, expected', [
+    ([10, 2, 9, 99], False, '!'),
+    ([10, 11, 4, 2, 5, 99], False, ''),  # long invalid recipient
+    ([4, 2, 5, 3, 1, 10, 2, 5, 99], False, ''),  # missing role on restart
+    ([6, 2, 5, 99], False, ''),  # role already present in template
+    ([10, 99], False, ''),  # incomplete header
+    ([4, 2, 5, 3, 1, 6, 2, 9, 99], False, '!'),
+    ([9, 3, 1, 4, 2, 5, 99], True, '!'),
+    ([7, 3, 1, 6, 2, 8, 99], True, '\ufffd\ufffd'),  # no UTF-8 across frames
+])
+def test_muse_framing(ids, direct, expected):
+    from airllm.muse_chat import visible_text
+    from airllm.server import ChatStreamSession
+
+    class Vocab(MuseVocab):
+        def token_bytes(self, tid):
+            if tid == 10:
+                return b' to=user'
+            if tid == 11:
+                return b' ' * 56
+            return super().token_bytes(tid)
+
+    session = ChatStreamSession(1, iter(()))
+    assert ''.join(visible_text(Vocab(), iter(ids), session, direct)) == expected
+    assert session.completion_tokens == len(ids) - 1
+
+
+def test_muse_http_failures_and_reuse():
+    from airllm.server import MuseChatBackend
+
+    class Faults(MuseReplay):
+        attempts = 0
+        releases = 0
+
+        def generate_stream(self, *args, **kwargs):
+            self.attempts += 1
+            try:
+                if self.attempts <= 2:
+                    raise RuntimeError('internal details')
+                yield 9
+                if self.attempts == 3:
+                    raise TimeoutError('internal details')
+                yield 99
+            finally:
+                self.releases += 1
+
+    engine = Faults()
+    backend = MuseChatBackend(engine, MuseVocab(), direct=True)
+    srv = create_server(port=0, model_instance=backend)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f'http://127.0.0.1:{srv.server_port}/v1/chat/completions'
+    try:
+        data = {'messages': [{'role': 'user', 'content': 'Hi'}]}
+        status, _, raw = _http_request(url, data=data)
+        assert status == 500 and 'internal details' not in raw
+        for partial in (False, True):
+            status, _, raw = _http_request(url, data=dict(data, stream=True))
+            assert status == 200 and 'internal details' not in raw
+            events = [x[6:] for x in raw.splitlines() if x.startswith('data: ')]
+            assert events.pop() == '[DONE]'
+            assert json.loads(events.pop())['error']['code'] == 'inference_failed'
+            assert len(events) == 1 + int(partial)
+            assert all(json.loads(e)['choices'][0]['finish_reason'] is None for e in events)
+        status, _, raw = _http_request(url, data=data)
+        assert status == 200 and json.loads(raw)['choices'][0]['message']['content'] == '!'
+        assert engine.releases == 4
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_muse_hidden_generation_stops_on_shutdown():
+    from airllm.server import MuseChatBackend
+
+    started = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+
+    class Hidden(MuseReplay):
+        def generate_stream(self, *args, **kwargs):
+            try:
+                yield 4
+                yield 2
+                started.set()
+                assert release.wait(3)
+                yield 5
+                pytest.fail('continued after shutdown')
+            finally:
+                closed.set()
+
+    srv = create_server(port=0, model_instance=MuseChatBackend(Hidden(), MuseVocab()))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f'http://127.0.0.1:{srv.server_port}/v1/chat/completions'
+    response = []
+    client = threading.Thread(target=lambda: response.append(_http_request(
+        url, data={'messages': [{'role': 'user', 'content': 'Hi'}], 'stream': True})))
+    client.start()
+    try:
+        assert started.wait(2)
+        srv.stopping.set()
+        release.set()
+        client.join(4)
+        assert closed.is_set()
+        assert 'hidden' not in response[0][2] and 'inference_failed' in response[0][2]
+    finally:
+        release.set()
+        srv.shutdown()
+        srv.server_close()
+        client.join()
