@@ -376,6 +376,18 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   Omit `--muse-drafter` or set `--n-draft 0` for ordinary greedy decoding.
   Both skip loading the drafter in the server. A `WayraMuse` Python session
   can still load it once and vary `n_draft` between requests.
+- The server drafts adaptively by default: each step it drafts 15 tokens, then
+  verifies 3, 7 or 15 of them, whichever the drafter's confidence makes
+  cheapest per expected token (`--n-draft` is the maximum, default 15). It also
+  copies: when the output repeats a long stretch of the prompt, up to 64 tokens
+  of the repeat are checked in one GPU pass. On an RX 6400 with 48 CPU layers, a
+  512-token whole-file code edit decoded 2.8x faster (6.0 to 17.0 tokens/s,
+  same text). Prose and rewrites gain little. Use `--muse-draft-policy fixed`
+  (default `--n-draft 3`) and `--no-muse-copy-spans` for the previous behaviour.
+  In Python, pass `draft_policy="adaptive", copy_spans=True` to `generate()`
+  (its defaults stay fixed and off); `MuseChatBackend` uses the server defaults.
+  Greedy text can still differ where the top two tokens nearly tie, since the
+  CPU kernel for 8+ rows and the GPU pass round differently.
 - Text only, one generation at a time, no tools. `stream: false` returns JSON.
   Only `to=user` text is returned. The generation budget includes hidden tokens
   and framing, so a short limit can produce an empty response with `length`.

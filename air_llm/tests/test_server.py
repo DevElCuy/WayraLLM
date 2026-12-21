@@ -239,9 +239,10 @@ class MuseVocab:
 class MuseReplay:
     n_ctx = 14
 
-    def generate_stream(self, prompt, budget, *, n_draft, eos_ids):
+    def generate_stream(self, prompt, budget, *, n_draft, eos_ids, draft_policy, copy_spans):
         assert prompt == [10, 11, 12] and budget <= 11
-        assert n_draft == 3 and eos_ids == (99,)
+        assert n_draft == 15 and eos_ids == (99,)
+        assert draft_policy == 'adaptive' and copy_spans is True
         self.closed = False
         try:
             yield from [4, 2, 5, 3, 1, 6, 2, 7, 8, 9, 99][:budget]
@@ -307,9 +308,15 @@ def test_muse_cli(monkeypatch):
     monkeypatch.setattr(server, 'run_server', lambda **kw: None)
     server._main(['--muse-model', 'target', '--muse-drafter', 'draft', '--muse-prefill-batch', '224'])
     assert opened['path'] == 'target' and opened['drafter'] == 'draft'
-    assert opened['prefill_batch'] == 224 and opened['n_draft'] == 3 and opened['closed']
+    assert opened['prefill_batch'] == 224 and opened['n_draft'] == 15 and opened['closed']
+    assert opened['draft_policy'] == 'adaptive' and opened['copy_spans'] is True
     server._main(['--muse-model', 'target', '--muse-drafter', 'unused', '--n-draft', '0'])
     assert opened['drafter'] is None and opened['n_draft'] == 0
+    server._main(['--muse-model', 'target', '--muse-drafter', 'draft', '--muse-draft-policy', 'fixed',
+                  '--no-muse-copy-spans'])
+    assert opened['n_draft'] == 3 and opened['draft_policy'] == 'fixed' and opened['copy_spans'] is False
+    with pytest.raises(SystemExit):
+        server._main(['--qwen4-trunk', 'trunk', '--muse-draft-policy', 'fixed'])
     with pytest.raises(SystemExit):
         server._main(['--muse-model', 'target', '--qwen4-trunk', 'wrong'])
 

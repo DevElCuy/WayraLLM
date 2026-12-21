@@ -264,11 +264,18 @@ class MuseChatBackend:
 
     model_name = 'muse-glimmer-1.5-30b'
 
-    def __init__(self, engine, tokenizer, *, n_draft=3, reasoning_effort='low', direct=False):
+    def __init__(self, engine, tokenizer, *, n_draft=15, reasoning_effort='low', direct=False,
+                 draft_policy='adaptive', copy_spans=True):
         if type(n_draft) is not int or not 0 <= n_draft <= 15:
             raise ValueError('Muse draft length must be 0..15')
         if reasoning_effort not in ('low', 'medium', 'high', 'xhigh'):
             raise ValueError('Unsupported Muse reasoning effort')
+        if draft_policy not in ('adaptive', 'fixed') or type(copy_spans) is not bool:
+            raise ValueError("Muse draft_policy must be 'adaptive' or 'fixed' and copy_spans a bool")
+        # Adaptive: n_draft is the maximum, 3, 7 or 15 drafter tokens per step.
+        # Copy spans: long repeats of the prompt verified in one streamed pass.
+        self.draft_policy = draft_policy
+        self.copy_spans = copy_spans
         self._infer_lock = threading.Lock()
         self._admission = threading.BoundedSemaphore(2)
         self.engine = engine
@@ -289,8 +296,9 @@ class MuseChatBackend:
         from .muse_chat import MuseTokenizer
         from .muse_native import WayraMuse
 
-        # This backend has a fixed draft length. Do not allocate a drafter
+        # With n_draft 0 the backend never drafts. Do not allocate a drafter
         # or inject its KV on a server that can never consume proposals.
+        # (Copy spans need no drafter.)
         if options.get('n_draft') == 0:
             drafter = None
         tok = MuseTokenizer(model)
@@ -331,7 +339,8 @@ class MuseChatBackend:
             raise _InvalidRequest('No room for generation in the Muse context window')
         session = ChatStreamSession(prompt_tokens=len(ids), chunks=iter(()))
         tokens = self.engine.generate_stream(ids, budget, n_draft=self.n_draft,
-                                             eos_ids=self.tokenizer.eog_ids)
+                                             eos_ids=self.tokenizer.eog_ids,
+                                             draft_policy=self.draft_policy, copy_spans=self.copy_spans)
         session.chunks = visible_text(self.tokenizer, tokens, session, self.direct)
         return session
 
@@ -779,6 +788,11 @@ def _main(argv: Optional[List[str]] = None) -> int:
                         help="Muse prompt batch (default: 128; larger batches use more VRAM)")
     parser.add_argument("--muse-direct", action="store_true", help="Prefill the assistant-to-user header")
     parser.add_argument("--muse-effort", choices=('low', 'medium', 'high', 'xhigh'))
+    parser.add_argument("--muse-draft-policy", choices=('adaptive', 'fixed'),
+                        help="adaptive (default): 3, 7 or 15 drafter tokens per step, up to --n-draft; "
+                             "fixed: always --n-draft")
+    parser.add_argument("--muse-copy-spans", action=argparse.BooleanOptionalAction, default=None,
+                        help="Verify long repeats of the prompt in one streamed pass (default: on)")
     model.add_argument("--qwen4-trunk", help="Path to Qwen4 trunk GGUF (-00001-of-00002.gguf)")
     parser.add_argument("--qwen4-ple", default=None, help="Optional path to Qwen4 PLE shard (-00002-of-00002.gguf)")
     parser.add_argument("--model-name", help="Model ID exposed on /v1/models")
@@ -794,7 +808,8 @@ def _main(argv: Optional[List[str]] = None) -> int:
         default=0,
         help="Decode steps between online GPU hot-expert bank refreshes (0=static, e.g. 32 for long answers)",
     )
-    parser.add_argument("--n-draft", type=int, help="Qwen4 MTP 0..3 (default 1); Muse DFlash-2 0..15 (default 3)")
+    parser.add_argument("--n-draft", type=int,
+                        help="Qwen4 MTP 0..3 (default 1); Muse DFlash-2 0..15 (default 15 adaptive, 3 fixed)")
     parser.add_argument("--api-key", default=None, help="Bearer API key (or set WAYRA_API_KEY)")
     args = parser.parse_args(argv)
 
@@ -805,17 +820,20 @@ def _main(argv: Optional[List[str]] = None) -> int:
             parser.error("Qwen4 expert options cannot be used with Muse")
         if args.muse_drafter == "":
             parser.error("--muse-drafter requires a non-empty path")
+        policy = args.muse_draft_policy or 'adaptive'
         backend = MuseChatBackend.from_gguf(
             args.muse_model, drafter=None if args.n_draft == 0 else args.muse_drafter,
             n_ctx=args.n_ctx, threads=args.threads,
             cpu_layers=48 if args.muse_cpu_layers is None else args.muse_cpu_layers,
-            n_draft=3 if args.n_draft is None else args.n_draft,
+            n_draft=(15 if policy == 'adaptive' else 3) if args.n_draft is None else args.n_draft,
             prefill_batch=args.muse_prefill_batch or 128, reasoning_effort=args.muse_effort or 'low',
-            direct=args.muse_direct,
+            direct=args.muse_direct, draft_policy=policy,
+            copy_spans=True if args.muse_copy_spans is None else args.muse_copy_spans,
         )
     else:
         if (args.muse_drafter or args.muse_cpu_layers is not None or args.muse_prefill_batch
-                or args.muse_direct or args.muse_effort):
+                or args.muse_direct or args.muse_effort or args.muse_draft_policy
+                or args.muse_copy_spans is not None):
             parser.error("Muse options require --muse-model")
         backend = Qwen4ChatBackend.from_gguf(
             args.qwen4_trunk, ple=args.qwen4_ple, n_ctx=args.n_ctx, threads=args.threads,

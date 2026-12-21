@@ -17,7 +17,20 @@ _PLUGINS = str(Path(os.environ.get("LLAMA_CPP", "/sandbox/llama.cpp")) / "build-
 N_VOCAB, MAX_BATCH, MAX_ROWS = 202048, 128, 16
 # MAX_BATCH remains safe for callers using the original fixed-size API.
 DEFAULT_BATCH, MAX_PREFILL_BATCH = MAX_BATCH, 224
+# Batches of at least STREAM_MIN tokens take the engine's streamed path, which
+# can return the greedy id of every position (see verify_ids).
+STREAM_MIN = 24
 _STATS = ("cpu_s", "gpu_s", "draft_s", "passes", "tokens", "drafts", "stream_s")
+
+# Adaptive draft length: verify 4, 8 or 16 rows (whole 8-row CPU tiles) and pick
+# the length with the most expected tokens per millisecond. Costs measured on a
+# Ryzen 5 3600 + RX 6400 with 6 threads; only their ratios matter.
+_ADAPTIVE_LENGTHS = (3, 7, 15)
+_VERIFY_MS = {4: 534, 8: 686, 16: 1266}
+_DRAFT_MS = 64
+# Copy spans: when the last 3 tokens repeat earlier context and the agreement
+# reaches 16 tokens, propose up to 64 tokens that followed, in one streamed pass.
+_SPAN_KEY, _SPAN_AGREE, _SPAN_MAX = 3, 16, 64
 
 
 def _load(path):
@@ -32,6 +45,7 @@ def _load(path):
         ("wmg_decode", C.c_int, [C.c_void_p, i32, C.c_int, C.c_int, i32, f32]),
         ("wmg_rollback", C.c_int, [C.c_void_p, C.c_int]),
         ("wmg_draft", C.c_int, [C.c_void_p, C.c_int32, C.c_int, C.c_float, i32]),
+        ("wmg_draft_p", C.c_int, [C.c_void_p, C.c_int32, C.c_int, i32, f32]),
         ("wmg_stats", None, [C.c_void_p, f64]),
     ):
         fn = getattr(lib, name)
@@ -68,6 +82,30 @@ def _token_ids(values):
         return [_token_id(t) for t in values]
     except TypeError as exc:
         raise ValueError("expected a sequence of token IDs") from exc
+
+
+class _CopySpans:
+    """Prompt-lookup copy spans over a growing token history (the caller appends to `history`)."""
+
+    def __init__(self, history):
+        self.history = history
+        self.latest = {}   # 3-gram -> latest start p with a token after it (p + 3 < len)
+        self.indexed = 0
+
+    def propose(self, limit):
+        h, n = self.history, len(self.history)
+        for p in range(self.indexed, n - _SPAN_KEY):
+            self.latest[tuple(h[p:p + _SPAN_KEY])] = p
+        self.indexed = max(self.indexed, n - _SPAN_KEY)
+        p = self.latest.get(tuple(h[-_SPAN_KEY:]))
+        if p is None:
+            return []
+        agree = _SPAN_KEY  # extend the match backwards, up to the threshold
+        while agree < _SPAN_AGREE and p + _SPAN_KEY - agree - 1 >= 0 \
+                and h[p + _SPAN_KEY - agree - 1] == h[n - agree - 1]:
+            agree += 1
+        span = h[p + _SPAN_KEY:p + _SPAN_KEY + limit]
+        return span if agree >= _SPAN_AGREE and len(span) + 1 >= STREAM_MIN else []
 
 
 class WayraMuse:
@@ -153,24 +191,60 @@ class WayraMuse:
             self._check(n)
         return out[:n].tolist()
 
+    def draft_p(self, anchor, k):
+        """Draft exactly k tokens after `anchor`; also return the drafter's top probability at each step."""
+        handle = self._session()
+        k = _integer(k, "draft length", 1, MAX_ROWS - 1)
+        anchor = _token_id(anchor)
+        out = np.zeros(k, np.int32)
+        probs = np.zeros(k, np.float32)
+        n = self.lib.wmg_draft_p(handle, anchor, k, _ptr(out, C.c_int32), _ptr(probs, C.c_float))
+        if n < 0:
+            self._check(n)
+        return out[:n].tolist(), probs[:n].tolist()
+
+    def verify_ids(self, tokens):
+        """Append STREAM_MIN..prefill_batch tokens in one streamed pass; return the greedy id after each position."""
+        handle = self._session()
+        t = np.array(_token_ids(tokens), dtype=np.int32)
+        if not STREAM_MIN <= len(t) <= self.prefill_batch:
+            raise ValueError(f"verify_ids needs {STREAM_MIN}..{self.prefill_batch} tokens")
+        ids = np.zeros(len(t), np.int32)
+        self._check(self.lib.wmg_decode(handle, _ptr(t, C.c_int32), len(t), len(t), _ptr(ids, C.c_int32), None))
+        return ids.tolist()
+
+    def _adaptive_draft(self, anchor, cap, left):
+        """Draft at the deepest allowed length, then keep the prefix with the most expected tokens per ms."""
+        lengths = [n for n in _ADAPTIVE_LENGTHS if n <= cap]
+        if not lengths:
+            return self.draft(anchor, min(cap, left), 0.0)
+        guess, probs = self.draft_p(anchor, lengths[-1])
+        reach = np.cumprod(probs)  # probability that the first i+1 guesses all hold
+        best = max(lengths, key=lambda n: (1 + reach[:n].sum()) / (_VERIFY_MS[n + 1] + _DRAFT_MS))
+        return guess[:min(best, left)]
+
     def stats(self):
         handle = self._session()
         v = np.zeros(len(_STATS))
         self.lib.wmg_stats(handle, _ptr(v, C.c_double))
         return dict(zip(_STATS, v.tolist()))
 
-    def generate(self, tokens, max_new_tokens, *, n_draft=3, p_min=0.0, proposer=None, eos_ids=()):
+    def generate(self, tokens, max_new_tokens, *, n_draft=3, p_min=0.0, proposer=None, eos_ids=(),
+                 draft_policy="fixed", copy_spans=False):
         """Greedy generation from an empty context. Returns (token ids, stats).
 
         `proposer(history, k)` may return up to k guesses; the DFlash-2 drafter is used when it returns none.
+        draft_policy="adaptive" treats n_draft as the maximum and picks 3, 7 or 15 drafter tokens per step
+        (p_min is then unused). copy_spans=True verifies long repeats of earlier context in one streamed pass.
         """
         stats = {}
         stream = self.generate_stream(tokens, max_new_tokens, n_draft=n_draft, p_min=p_min,
-                                      proposer=proposer, eos_ids=eos_ids, stats=stats)
+                                      proposer=proposer, eos_ids=eos_ids, stats=stats,
+                                      draft_policy=draft_policy, copy_spans=copy_spans)
         return list(stream), stats
 
     def generate_stream(self, tokens, max_new_tokens, *, n_draft=3, p_min=0.0, proposer=None,
-                        eos_ids=(), stats=None):
+                        eos_ids=(), stats=None, draft_policy="fixed", copy_spans=False):
         """Yield only verified IDs, including EOG. Closing stops further work.
 
         The next request resets state even after cancellation. Optional timings
@@ -184,16 +258,22 @@ class WayraMuse:
         if not lock.acquire(blocking=False):
             raise RuntimeError("Muse generation already active; close or exhaust the stream first")
         try:
-            yield from self._generate(tokens, max_new_tokens, n_draft, p_min, proposer, eos_ids, stats)
+            yield from self._generate(tokens, max_new_tokens, n_draft, p_min, proposer, eos_ids, stats,
+                                      draft_policy, copy_spans)
         finally:
             lock.release()
 
-    def _generate(self, tokens, max_new_tokens, n_draft, p_min, proposer, eos_ids, stats):
+    def _generate(self, tokens, max_new_tokens, n_draft, p_min, proposer, eos_ids, stats,
+                  draft_policy="fixed", copy_spans=False):
         tokens = _token_ids(tokens)
         if not tokens:
             raise ValueError("expected a non-empty prompt")
         max_new_tokens = _integer(max_new_tokens, "max_new_tokens", 1, self.n_ctx)
         n_draft = _integer(n_draft, "draft length", 0, MAX_ROWS - 1)
+        if draft_policy not in ("fixed", "adaptive"):
+            raise ValueError("draft_policy must be 'fixed' or 'adaptive'")
+        if not isinstance(copy_spans, bool):
+            raise ValueError("copy_spans must be a bool")
         if len(tokens) + max_new_tokens > self.n_ctx:
             raise ValueError("generation would exceed the context")
         eos = frozenset(_token_ids(eos_ids))
@@ -205,18 +285,26 @@ class WayraMuse:
         out = [ids[-1]]
         t1 = time.perf_counter()
         before = self.stats() if stats is not None else None
-        steps = drafted = accepted = 0
+        steps = drafted = accepted = spans = span_accepted = 0
+        history = tokens + out
+        lookup = _CopySpans(history) if copy_spans else None
         try:
             yield out[0]
             while len(out) < max_new_tokens and out[-1] not in eos:
-                k = min(n_draft, max_new_tokens - len(out) - 1)
-                guess = []
-                if k > 0:
+                left = max_new_tokens - len(out) - 1
+                guess, span = [], False
+                if lookup is not None and left >= STREAM_MIN - 1:
+                    guess = lookup.propose(min(_SPAN_MAX, left, self.prefill_batch - 1))
+                    span = bool(guess)
+                k = min(n_draft, left)
+                if not span and k > 0:
                     if proposer is not None:
                         guess = _token_ids(islice(proposer(tokens + out, k), k))
                     if not guess and self.has_drafter:
-                        guess = self.draft(out[-1], k, p_min)
-                ids = self.decode([out[-1]] + guess, len(guess) + 1)
+                        guess = (self._adaptive_draft(out[-1], n_draft, left) if draft_policy == "adaptive"
+                                 else self.draft(out[-1], k, p_min))
+                ids = (self.verify_ids([out[-1]] + guess) if span
+                       else self.decode([out[-1]] + guess, len(guess) + 1))
                 m = 0
                 while m < len(guess) and guess[m] == ids[m]:
                     m += 1
@@ -224,8 +312,12 @@ class WayraMuse:
                 steps += 1
                 drafted += len(guess)
                 accepted += m
+                if span:
+                    spans += 1
+                    span_accepted += m
                 for t in ids[:m + 1]:
                     out.append(t)
+                    history.append(t)
                     yield t
                     if t in eos or len(out) == max_new_tokens:
                         break
@@ -234,7 +326,7 @@ class WayraMuse:
                 t2 = time.perf_counter()
                 stats.update({key: value - before[key] for key, value in self.stats().items()})
                 stats.update(prefill_s=t1 - t0, decode_s=t2 - t1, steps=steps,
-                             drafted=drafted, accepted=accepted,
+                             drafted=drafted, accepted=accepted, spans=spans, span_accepted=span_accepted,
                              decode_tok_s=(len(out) - 1) / (t2 - t1) if len(out) > 1 else 0.0,
                              acceptance=accepted / drafted if drafted else 0.0)
 

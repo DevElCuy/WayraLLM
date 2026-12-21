@@ -219,6 +219,7 @@ def test_native_rejects_null_handle():
     assert lib.wmg_rollback(None, 0) != 0
     assert lib.wmg_decode(None, None, 0, 0, None, None) != 0
     assert lib.wmg_draft(None, 0, 1, 0, None) < 0
+    assert lib.wmg_draft_p(None, 0, 1, None, None) < 0
 
 
 def test_empty_drafter_path():
@@ -246,3 +247,119 @@ def test_zero_draft_real_target_and_validation_recovery():
         assert session.finish_reason == 'stop' and engine.stats()['drafts'] == 0
     finally:
         backend.close()
+
+
+def test_copy_spans_lookup():
+    text = list(range(100, 160))                      # 60 distinct tokens
+    history = [1, 2] + text + [7] + text[:20]         # the last 20 tokens repeat the start of `text`
+    spans = m._CopySpans(history)
+    assert spans.propose(64) == text[20:] + [7] + text[:20]   # all that followed the earlier copy
+    assert spans.propose(10) == []                    # too short for one streamed pass
+    short = [1, 2] + text + [7] + [5] * 10 + text[:5]  # agreement of 5 tokens only
+    assert m._CopySpans(short).propose(64) == []
+    assert m._CopySpans([1, 2, 3]).propose(64) == []  # the only 3-gram is the current suffix
+
+
+def test_adaptive_draft_and_copy_span_generation():
+    text = list(range(100, 160))
+
+    class Scripted(m.WayraMuse):
+        n_ctx = 512
+        prefill_batch = 128
+        has_drafter = True
+
+        def __init__(self, probs):
+            self.calls, self.probs = [], probs
+
+        def reset(self):
+            pass
+
+        def stats(self):
+            return {}
+
+        def decode(self, tokens, rows=1, logits=False):
+            self.calls.append(('decode', len(tokens), rows))
+            return [text[20]] * max(rows, 1)              # never confirms a drafter guess
+
+        def verify_ids(self, tokens):
+            self.calls.append(('verify', len(tokens)))
+            return list(tokens[1:]) + [999]              # every proposed token holds
+
+        def draft_p(self, anchor, k):
+            self.calls.append(('draft_p', k))
+            return [5] * k, [self.probs] * k
+
+        def rollback(self, n):
+            self.calls.append(('rollback', n))
+
+    # The prompt ends inside a repeat and the first token continues it: one 61-token copy span.
+    prompt = [1, 2] + text + [7] + text[:20]
+    engine = Scripted(probs=0.0)
+    out, stats = engine.generate(prompt, 100, n_draft=15, draft_policy='adaptive', copy_spans=True)
+    assert out[1:63] == text[21:] + [7] + text[:21] + [999] and len(out) == 100
+    assert engine.calls[1] == ('verify', 62) and stats['spans'] == 1 and stats['span_accepted'] == 61
+    # No repeat left: adaptive drafting draws 15 and keeps 3 when guesses look hopeless ...
+    assert ('draft_p', 15) in engine.calls and ('decode', 4, 4) in engine.calls
+    # ... and 15 when they look certain.
+    engine = Scripted(probs=1.0)
+    engine.generate([1, 2, 3], 20, n_draft=15, draft_policy='adaptive')
+    assert ('decode', 16, 16) in engine.calls
+    # n_draft caps the adaptive length.
+    engine = Scripted(probs=1.0)
+    engine.generate([1, 2, 3], 20, n_draft=7, draft_policy='adaptive')
+    assert ('draft_p', 7) in engine.calls and ('decode', 8, 8) in engine.calls
+    with pytest.raises(ValueError, match='draft_policy'):
+        engine.generate([1], 2, draft_policy='tree')
+    with pytest.raises(ValueError, match='copy_spans'):
+        engine.generate([1], 2, copy_spans=1)
+
+
+def test_verify_ids_and_draft_p_validation():
+    class Stub:
+        def wmg_decode(self, handle, ptr, n, rows, ids, logits):
+            self.call = (n, rows, logits)
+            return 0
+
+        def wmg_draft_p(self, handle, anchor, k, out, probs):
+            return k
+
+    engine = m.WayraMuse.__new__(m.WayraMuse)
+    engine.handle, engine.lib = 1, Stub()
+    engine.prefill_batch = m.DEFAULT_BATCH
+    assert len(engine.verify_ids([1] * m.STREAM_MIN)) == m.STREAM_MIN
+    assert engine.lib.call == (m.STREAM_MIN, m.STREAM_MIN, None)
+    for n in (m.STREAM_MIN - 1, m.DEFAULT_BATCH + 1):
+        with pytest.raises(ValueError, match='verify_ids'):
+            engine.verify_ids([1] * n)
+    ids, probs = engine.draft_p(1, 15)
+    assert len(ids) == len(probs) == 15
+    for k in (0, 16):
+        with pytest.raises(ValueError, match='draft length'):
+            engine.draft_p(1, k)
+    engine.handle = None
+    with pytest.raises(RuntimeError, match='closed'):
+        engine.verify_ids([1] * m.STREAM_MIN)
+
+
+@needs_lib
+@needs_gpu
+def test_muse_verify_ids_matches_decode_and_copy_spans():
+    import numpy as np
+
+    text = list(range(1000, 1060))
+    with m.WayraMuse(MODEL_PATH, DFLASH_PATH, cpu_layers=48, n_ctx=512) as model:
+        model.decode([200000] + text, rows=0)
+        window = text[:40]
+        full = model.verify_ids(window)              # 40 rows, head in 16-row chunks
+        model.rollback(40)
+        last16, logits = model.decode(window, rows=16, logits=True)
+        model.rollback(40)
+        assert full[24:] == last16 == logits.argmax(axis=1).tolist()
+        prompt = [200000] + text + [7] + text[:20]
+        out, stats = model.generate(prompt, 48, n_draft=15, draft_policy='adaptive', copy_spans=True)
+        ref, _ = model.generate(prompt, 48, n_draft=3)
+        assert len(out) == 48 and stats['tokens'] == stats['steps'] + stats['drafted']
+        if out[0] == text[20]:                       # the model continued the repeat
+            assert stats['spans'] >= 1
+        diverge = next((i for i, (a, b) in enumerate(zip(out, ref)) if a != b), None)
+        print('copy-span vs fixed: first divergence', diverge)

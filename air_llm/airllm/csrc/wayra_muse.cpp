@@ -167,6 +167,106 @@ template <int R> static void dot_q4k(int64_t nb, const BlockQ4K * x, const Block
     }
 }
 
+// 6-bit scales (bytes 0..7) and mins (bytes 8..15) of one block, as ggml unpacks them
+static inline void unpack_scales(const uint8_t * s12, uint8_t * out16) {
+    uint32_t u[4];
+    memcpy(u, s12, 12);
+    u[3] = ((u[2] >> 4) & 0x0f0f0f0f) | (((u[1] >> 6) & 0x03030303) << 4);
+    const uint32_t t = u[1] & 0x3f3f3f3f;
+    u[1] = (u[2] & 0x0f0f0f0f) | (((u[0] >> 6) & 0x03030303) << 4);
+    u[2] = t;
+    u[0] &= 0x3f3f3f3f;
+    memcpy(out16, u, 16);
+}
+
+// 8x8 transpose of int32: in[k] holds row k's 8 groups; out[g] holds group g of rows 0..7
+static inline void transpose8(const __m256i * in, __m256i * out) {
+    const __m256i t0 = _mm256_unpacklo_epi32(in[0], in[1]), t1 = _mm256_unpackhi_epi32(in[0], in[1]);
+    const __m256i t2 = _mm256_unpacklo_epi32(in[2], in[3]), t3 = _mm256_unpackhi_epi32(in[2], in[3]);
+    const __m256i t4 = _mm256_unpacklo_epi32(in[4], in[5]), t5 = _mm256_unpackhi_epi32(in[4], in[5]);
+    const __m256i t6 = _mm256_unpacklo_epi32(in[6], in[7]), t7 = _mm256_unpackhi_epi32(in[6], in[7]);
+    const __m256i u0 = _mm256_unpacklo_epi64(t0, t2), u1 = _mm256_unpackhi_epi64(t0, t2);
+    const __m256i u2 = _mm256_unpacklo_epi64(t1, t3), u3 = _mm256_unpackhi_epi64(t1, t3);
+    const __m256i u4 = _mm256_unpacklo_epi64(t4, t6), u5 = _mm256_unpackhi_epi64(t4, t6);
+    const __m256i u6 = _mm256_unpacklo_epi64(t5, t7), u7 = _mm256_unpackhi_epi64(t5, t7);
+    out[0] = _mm256_permute2x128_si256(u0, u4, 0x20); out[4] = _mm256_permute2x128_si256(u0, u4, 0x31);
+    out[1] = _mm256_permute2x128_si256(u1, u5, 0x20); out[5] = _mm256_permute2x128_si256(u1, u5, 0x31);
+    out[2] = _mm256_permute2x128_si256(u2, u6, 0x20); out[6] = _mm256_permute2x128_si256(u2, u6, 0x31);
+    out[3] = _mm256_permute2x128_si256(u3, u7, 0x20); out[7] = _mm256_permute2x128_si256(u3, u7, 0x31);
+}
+
+// 8 consecutive weight rows (row k at w + k*rs bytes) x NT tokens, straight from the GGUF layout.
+// out[t*os + k] = row k . token t. Integer totals per block equal dot_q4k's; only the float summation order differs.
+template <int NT>
+static void tile8(int64_t nb, const uint8_t * w, size_t rs, const BlockQ8K * const * y, float * out, int64_t os) {
+    const __m256i low = _mm256_set1_epi8(0xF);
+    __m256 acc[NT], accm[NT];
+    for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); accm[t] = _mm256_setzero_ps(); }
+    for (int64_t i = 0; i < nb; ++i) {
+        const BlockQ4K * x[8];
+        for (int k = 0; k < 8; ++k) x[k] = reinterpret_cast<const BlockQ4K *>(w + k * rs) + i;
+        alignas(16) uint8_t sm[8][16];
+        alignas(16) uint16_t dd[8], dm[8];
+        for (int k = 0; k < 8; ++k) { unpack_scales(x[k]->scales, sm[k]); dd[k] = x[k]->d; dm[k] = x[k]->dmin; }
+        // scales transposed to [sub-block][row], each duplicated into an int16 pair to match maddubs' output
+        const __m128i r01 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(sm[0])), _mm_loadl_epi64(reinterpret_cast<const __m128i *>(sm[1])));
+        const __m128i r23 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(sm[2])), _mm_loadl_epi64(reinterpret_cast<const __m128i *>(sm[3])));
+        const __m128i r45 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(sm[4])), _mm_loadl_epi64(reinterpret_cast<const __m128i *>(sm[5])));
+        const __m128i r67 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(sm[6])), _mm_loadl_epi64(reinterpret_cast<const __m128i *>(sm[7])));
+        const __m128i a0 = _mm_unpacklo_epi16(r01, r23), a1 = _mm_unpackhi_epi16(r01, r23);
+        const __m128i b0 = _mm_unpacklo_epi16(r45, r67), b1 = _mm_unpackhi_epi16(r45, r67);
+        const __m128i z[4] = {_mm_unpacklo_epi32(a0, b0), _mm_unpackhi_epi32(a0, b0), _mm_unpacklo_epi32(a1, b1), _mm_unpackhi_epi32(a1, b1)};
+        __m256i scl[8];
+        for (int s = 0; s < 8; ++s) {
+            const __m128i v = (s & 1) ? _mm_srli_si128(z[s >> 1], 8) : z[s >> 1];
+            scl[s] = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(v, v));
+        }
+        // mins as int16: mn[k] = [row k | row k+4]
+        __m256i mn[4];
+        for (int k = 0; k < 4; ++k)
+            mn[k] = _mm256_set_m128i(_mm_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(sm[k + 4] + 8))),
+                                     _mm_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(sm[k] + 8))));
+        const __m256 d8 = _mm256_cvtph_ps(_mm_load_si128(reinterpret_cast<const __m128i *>(dd)));
+        const __m256 m8 = _mm256_cvtph_ps(_mm_load_si128(reinterpret_cast<const __m128i *>(dm)));
+
+        __m256i tot[NT];
+        for (int t = 0; t < NT; ++t) tot[t] = _mm256_setzero_si256();
+        for (int j = 0; j < 4; ++j) {
+            __m256i g[8];
+            {
+                __m256i r[8];
+                for (int k = 0; k < 8; ++k) r[k] = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[k]->qs + 32 * j));
+                transpose8(r, g);
+            }
+            for (int h = 0; h < 2; ++h) {      // h = 0: low nibbles, sub-block 2j; h = 1: high nibbles, sub-block 2j+1
+                __m256i a[NT];
+                for (int t = 0; t < NT; ++t) a[t] = _mm256_setzero_si256();
+#pragma GCC unroll 1
+                for (int q = 0; q < 8; ++q) {
+                    const __m256i wq = h ? _mm256_and_si256(_mm256_srli_epi16(g[q], 4), low) : _mm256_and_si256(g[q], low);
+                    for (int t = 0; t < NT; ++t) {
+                        int32_t xv;
+                        memcpy(&xv, y[t][i].qs + 64 * j + 32 * h + 4 * q, 4);
+                        // |lane| <= 2*15*128 per step, <= 30720 after 8 steps: fits int16
+                        a[t] = _mm256_add_epi16(a[t], _mm256_maddubs_epi16(wq, _mm256_set1_epi32(xv)));
+                    }
+                }
+                for (int t = 0; t < NT; ++t) tot[t] = _mm256_add_epi32(tot[t], _mm256_madd_epi16(a[t], scl[2 * j + h]));
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            const float yd = y[t][i].d;
+            const __m256i bs = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(y[t][i].bsums));
+            const __m256i hb = _mm256_broadcastsi128_si256(_mm_hadd_epi16(_mm256_castsi256_si128(bs), _mm256_extracti128_si256(bs, 1)));
+            const __m256i m = _mm256_hadd_epi32(_mm256_hadd_epi32(_mm256_madd_epi16(mn[0], hb), _mm256_madd_epi16(mn[1], hb)),
+                                                _mm256_hadd_epi32(_mm256_madd_epi16(mn[2], hb), _mm256_madd_epi16(mn[3], hb)));
+            acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(d8, _mm256_set1_ps(yd)), _mm256_cvtepi32_ps(tot[t]), acc[t]);
+            accm[t] = _mm256_fmadd_ps(_mm256_mul_ps(m8, _mm256_set1_ps(-yd)), _mm256_cvtepi32_ps(m), accm[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) _mm256_storeu_ps(out + t * os, _mm256_add_ps(acc[t], accm[t]));
+}
+
 struct Mul {                           // one CPU matmul; rows are handed out in chunks
     const uint8_t * w;
     int64_t cols, rows;
@@ -190,11 +290,16 @@ static void op_mul(ggml_tensor * dst, int, int nth, void * ud) {
     const size_t row = nb * sizeof(BlockQ4K);
     const BlockQ8K * y[TMAX];
     for (int64_t t = 0; t < nt; ++t) y[t] = reinterpret_cast<const BlockQ8K *>(static_cast<const uint8_t *>(xq->data) + t * xq->nb[1]);
+    // full groups of 8 tokens go through the 8-row tile; the rest through dot_q4k as before
+    const int64_t full = m.rows % 8 == 0 ? nt / 8 * 8 : 0;
+    float * out = static_cast<float *>(dst->data);
     for (int64_t r0; (r0 = m.next.fetch_add(chunk, std::memory_order_relaxed)) < m.rows;) {
+        for (int64_t r = r0; r < std::min(r0 + chunk, m.rows); r += 8)
+            for (int64_t t = 0; t < full; t += 8) tile8<8>(nb, m.w + r * row, row, y + t, out + t * m.rows + r, m.rows);
         for (int64_t r = r0; r < std::min(r0 + chunk, m.rows); ++r) {
             const auto * x = reinterpret_cast<const BlockQ4K *>(m.w + r * row);
             float v[4];
-            for (int64_t t = 0; t < nt; t += 4) {
+            for (int64_t t = full; t < nt; t += 4) {
                 const int k = std::min<int64_t>(4, nt - t);
                 switch (k) {
                     case 1: dot_q4k<1>(nb, x, y + t, v); break;
@@ -258,6 +363,7 @@ struct Engine {
     // Once graph setup or execution has started, an exception can invalidate
     // scratch pointers or leave partial KV writes. Reset alone is not recovery.
     bool needs_reopen = false;
+    float * dprobs = nullptr;           // optional: drafter top probability per step (wmg_draft_p)
     struct GraphOperation {
         bool & failed;
         const int depth = std::uncaught_exceptions();
@@ -606,7 +712,14 @@ struct Engine {
             if (has_draft && tap(l) >= 0) store(h, tap_view(feat, tap(l)));
             h = layer(l, h, false, nring, nfull);
         }
-        if (rows) {
+        if (rows > DMAX && !want_logits) {
+            // long verification (ids only): the head in chunks of DMAX rows, so its scratch stays at DMAX rows of logits
+            for (int64_t r0 = 0; r0 < rows; r0 += DMAX) {
+                const int64_t cnt = std::min<int64_t>(DMAX, rows - r0);
+                auto * lg = ggml_mul_mat(c, w.at("output.weight"), rms(v2(h, cnt, T - rows + r0), w.at("output_norm.weight")));
+                store(ggml_argmax(c, lg), ggml_view_1d(c, ids, cnt, r0 * ids->nb[0]));
+            }
+        } else if (rows) {
             auto * lg = ggml_mul_mat(c, w.at("output.weight"), rms(v2(h, rows, T - rows), w.at("output_norm.weight")));
             store(ggml_argmax(c, lg), ggml_view_1d(c, ids, rows, 0));
             if (want_logits) store(ggml_scale(c, ggml_tanh(c, ggml_scale(c, lg, LOGIT_SCALE / SOFTCAP)), SOFTCAP), v2(logits, rows));
@@ -720,7 +833,9 @@ struct Engine {
 
     // appends n tokens; greedy ids (and logits) of the last `rows` positions
     void decode(const int32_t * tok, int n, int rows, int32_t * out, float * lg) {
-        if (n < 1 || n > batch_cap || rows < 0 || rows > std::min<int>(n, DMAX) || (rows && !out)) fail("bad batch");
+        // more than DMAX rows only for streamed passes without logits (long copy-span verification)
+        const int rmax = (n >= STREAM_MIN && !lg) ? n : std::min<int>(n, DMAX);
+        if (n < 1 || n > batch_cap || rows < 0 || rows > rmax || (rows && !out)) fail("bad batch");
         if (n_past + n > n_ctx) fail("context is full");
         const int64_t p0 = n_past;
         std::vector<float> e(N * n);
@@ -812,6 +927,7 @@ struct Engine {
                 if (s[j] > s[best]) best = j;
             }
             for (int j = 0; j < TOPK; ++j) sum += std::exp(s[j] - s[best]);
+            if (dprobs) dprobs[i] = 1.0f / sum;
             if (1.0f / sum < p_min) break;
             out[made++] = from = cand[i][best];
         }
@@ -871,6 +987,12 @@ int wmg_decode(void * h, const int32_t * tok, int n, int rows, int32_t * ids, fl
     GUARD(1, session(h).decode(tok, n, rows, ids, logits); return 0;)
 }
 int wmg_rollback(void * h, int n) { GUARD(1, session(h).rollback(n); return 0;) }
+// greedy draft of k tokens plus the drafter's top probability at each step (no early stop)
+int wmg_draft_p(void * h, int32_t anchor, int k, int32_t * out, float * probs) {
+    GUARD(-1, auto & e = session(h); e.dprobs = probs; int n = -1;
+          try { n = e.draft(anchor, k, 0.0f, out); } catch (...) { e.dprobs = nullptr; throw; }
+          e.dprobs = nullptr; return n;)
+}
 int wmg_draft(void * h, int32_t anchor, int k, float p_min, int32_t * out) {
     GUARD(-1, return session(h).draft(anchor, k, p_min, out);)
 }
