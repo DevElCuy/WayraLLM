@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <fcntl.h>
 #include <immintrin.h>
 #include <map>
@@ -257,6 +258,13 @@ struct Engine {
     // Once graph setup or execution has started, an exception can invalidate
     // scratch pointers or leave partial KV writes. Reset alone is not recovery.
     bool needs_reopen = false;
+    struct GraphOperation {
+        bool & failed;
+        const int depth = std::uncaught_exceptions();
+        ~GraphOperation() noexcept {
+            if (std::uncaught_exceptions() > depth) failed = true;
+        }
+    };
 
     // Finish constructing the owner before acquiring resources. If loading,
     // allocation or graph reservation throws, ~Engine releases the partial set.
@@ -445,6 +453,7 @@ struct Engine {
         stage_layout(true);
     }
     void reset() {
+        GraphOperation operation{needs_reopen};
         ggml_backend_synchronize(gpu);
         ggml_backend_buffer_clear(gbuf, 0);
         ggml_backend_buffer_clear(cbuf, 0);
@@ -718,7 +727,7 @@ struct Engine {
         embed(tok, n, e.data());
 
         const int64_t nring = std::min(pad(p0 + n), ring), nfull = std::min(pad(p0 + n), pad(n_ctx));
-        needs_reopen = true;
+        GraphOperation operation{needs_reopen};
         auto & p = decode_plan(n, rows, lg != nullptr, nring, nfull);
         std::vector<int32_t> pos(n), rc(n), fc(n);
         for (int i = 0; i < n; ++i) {
@@ -753,7 +762,6 @@ struct Engine {
         ++st.passes; st.tokens += n;
         n_past += n; last = n;
         prune(nring, nfull);
-        needs_reopen = false;
     }
     void rollback(int64_t n) {
         if (n < 0 || n > last) fail("can only roll back tokens of the last batch");
@@ -770,7 +778,7 @@ struct Engine {
         tok[0] = anchor;
         std::vector<float> e(N * n);
         embed(tok.data(), n, e.data());
-        needs_reopen = true;
+        GraphOperation operation{needs_reopen};
         auto & p = draft_plan(n, nring);
         for (int64_t i = 0; i < n; ++i) { pos[i] = p0 + i; cell[i] = (p0 + i) % ring; dring_pos[cell[i]] = p0 + i; }
         std::vector<ggml_fp16_t> m;
@@ -808,7 +816,6 @@ struct Engine {
             out[made++] = from = cand[i][best];
         }
         st.draft += since(t0); ++st.drafts;
-        needs_reopen = false;
         return made;
     }
     void prune(int64_t nring, int64_t nfull) {      // drop graphs of outgrown cache sizes and of prefill batches
@@ -853,6 +860,10 @@ llama_model * wmg_vocab_open(const char * path) {
         if (!model) wmg::fail("cannot load Muse vocabulary");
         return model;
     )
+}
+// Inspect on error, without resetting or attempting to reuse a failed graph.
+int wmg_needs_reopen(void * h) {
+    return !h || static_cast<wmg::Engine *>(h)->needs_reopen;
 }
 void wmg_close(void * h) { delete static_cast<wmg::Engine *>(h); }
 int wmg_reset(void * h) { GUARD(1, session(h).reset(); return 0;) }

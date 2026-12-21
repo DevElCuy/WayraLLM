@@ -3,8 +3,11 @@
 One sequence, text token ids only, greedy decoding.
 """
 import ctypes as C
+import operator
 import os
+import threading
 import time
+from itertools import islice
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +27,7 @@ def _load(path):
         ("wmg_error", C.c_char_p, []),
         ("wmg_open", C.c_void_p, [C.c_char_p] * 3 + [C.c_int] * 4),
         ("wmg_close", None, [C.c_void_p]),
+        ("wmg_needs_reopen", C.c_int, [C.c_void_p]),
         ("wmg_reset", C.c_int, [C.c_void_p]),
         ("wmg_decode", C.c_int, [C.c_void_p, i32, C.c_int, C.c_int, i32, f32]),
         ("wmg_rollback", C.c_int, [C.c_void_p, C.c_int]),
@@ -39,27 +43,57 @@ def _ptr(a, t):
     return a.ctypes.data_as(C.POINTER(t))
 
 
+def _integer(value, label, least, greatest):
+    # operator.index does not truncate floats. Reject booleans explicitly
+    # and check before passing any potentially wide integer to ctypes.
+    if not isinstance(value, (bool, np.bool_)):
+        try:
+            number = operator.index(value)
+        except TypeError:
+            pass
+        else:
+            if least <= number <= greatest:
+                return number
+    raise ValueError(f"{label} must be an integer in {least}..{greatest}")
+
+
+def _token_id(value):
+    return _integer(value, "token ID", 0, N_VOCAB - 1)
+
+
+def _token_ids(values):
+    if isinstance(values, np.ndarray) and values.ndim != 1:
+        raise ValueError("expected one-dimensional token IDs")
+    try:
+        return [_token_id(t) for t in values]
+    except TypeError as exc:
+        raise ValueError("expected a sequence of token IDs") from exc
+
+
 class WayraMuse:
     """Native Muse Glimmer session. The first `cpu_layers` of the 52 layers run on the CPU, the rest on the GPU.
 
-    A session holds one sequence and is not thread-safe: use one session per thread, and only one per GPU,
-    since a single session already fills a 4 GiB card.
+    A session owns one sequence. Exhaust or close the current stream before
+    starting another. Low-level calls (including close) are not thread-safe;
+    do not mix them with active generation. Use only one session per 4 GiB GPU.
     """
 
     def __init__(self, model, drafter=None, *, n_ctx=2048, threads=6, cpu_layers=47, fast_kernel=True,
                  plugins=_PLUGINS, lib=_LIB, prefill_batch=DEFAULT_BATCH):
         self.handle = None
-        if not isinstance(prefill_batch, int) or not DEFAULT_BATCH <= prefill_batch <= MAX_PREFILL_BATCH:
-            raise ValueError("prefill_batch must be 128..224")
+        self.needs_reopen = False
+        self.n_ctx = _integer(n_ctx, "context size", 1, 131072)
+        threads = _integer(threads, "threads", 1, 64)
+        cpu_layers = _integer(cpu_layers, "CPU layers", 1, 52)
+        prefill_batch = _integer(prefill_batch, "prefill_batch", DEFAULT_BATCH, MAX_PREFILL_BATCH)
         draft_path = os.fsencode(drafter) if drafter is not None else b""
         if drafter is not None and (not draft_path or b"\0" in draft_path):
             raise ValueError("expected a non-empty drafter path or None")
         self.prefill_batch = prefill_batch
         self.lib = _load(lib)
         self.has_drafter = bool(draft_path)
-        self.n_ctx = n_ctx
         args = (os.fsencode(model), draft_path, os.fsencode(plugins),
-                n_ctx, threads, cpu_layers, int(fast_kernel))
+                self.n_ctx, threads, cpu_layers, int(fast_kernel))
         if prefill_batch == DEFAULT_BATCH:
             self.handle = self.lib.wmg_open(*args)
         else:
@@ -75,6 +109,7 @@ class WayraMuse:
 
     def _check(self, rc):
         if rc:
+            self.needs_reopen = bool(self.lib.wmg_needs_reopen(self.handle))
             raise RuntimeError(self._error())
 
     def _session(self):
@@ -89,10 +124,11 @@ class WayraMuse:
     def decode(self, tokens, rows=1, logits=False):
         """Append up to prefill_batch tokens; return the greedy ids (and logits) of the last `rows` positions."""
         handle = self._session()
-        # The ABI takes a pointer and length, not NumPy strides.
-        t = np.require(tokens, dtype=np.int32, requirements=['C', 'A'])
-        if t.ndim != 1 or not 1 <= len(t) <= self.prefill_batch or not 0 <= rows <= min(len(t), MAX_ROWS):
+        # Validate before narrowing; the ABI needs a contiguous int32 array.
+        t = np.array(_token_ids(tokens), dtype=np.int32)
+        if not 1 <= len(t) <= self.prefill_batch:
             raise ValueError("bad batch")
+        rows = _integer(rows, "rows", 0, min(len(t), MAX_ROWS))
         ids = np.zeros(max(rows, 1), np.int32)
         lg = np.zeros((rows, N_VOCAB), np.float32) if logits else None
         self._check(self.lib.wmg_decode(handle, _ptr(t, C.c_int32), len(t), rows, _ptr(ids, C.c_int32),
@@ -103,17 +139,18 @@ class WayraMuse:
     def rollback(self, n):
         """Drop the last n tokens of the most recent batch."""
         handle = self._session()
+        n = _integer(n, "rollback count", 0, self.prefill_batch)
         self._check(self.lib.wmg_rollback(handle, n))
 
     def draft(self, anchor, k, p_min=0.0):
         """Propose up to k tokens after `anchor`, the next token to be decoded."""
         handle = self._session()
-        if not 1 <= k < MAX_ROWS:
-            raise ValueError("draft length must be 1..15")
+        k = _integer(k, "draft length", 1, MAX_ROWS - 1)
+        anchor = _token_id(anchor)
         out = np.zeros(k, np.int32)
         n = self.lib.wmg_draft(handle, anchor, k, p_min, _ptr(out, C.c_int32))
         if n < 0:
-            raise RuntimeError(self._error())
+            self._check(n)
         return out[:n].tolist()
 
     def stats(self):
@@ -141,12 +178,25 @@ class WayraMuse:
         Stats are published on exhaustion or close after the first ID. Native
         counters include all work of the last verification batch.
         """
-        tokens = [int(t) for t in tokens]
-        if not tokens or max_new_tokens < 1 or not 0 <= n_draft < MAX_ROWS:
-            raise ValueError("expected a prompt, a positive token count and a draft length of 0..15")
+        # Ownership spans yields, not just a single decode call. Acquire on
+        # first advance so an unused generator never reserves the engine.
+        lock = self.__dict__.setdefault("_generation_lock", threading.Lock())
+        if not lock.acquire(blocking=False):
+            raise RuntimeError("Muse generation already active; close or exhaust the stream first")
+        try:
+            yield from self._generate(tokens, max_new_tokens, n_draft, p_min, proposer, eos_ids, stats)
+        finally:
+            lock.release()
+
+    def _generate(self, tokens, max_new_tokens, n_draft, p_min, proposer, eos_ids, stats):
+        tokens = _token_ids(tokens)
+        if not tokens:
+            raise ValueError("expected a non-empty prompt")
+        max_new_tokens = _integer(max_new_tokens, "max_new_tokens", 1, self.n_ctx)
+        n_draft = _integer(n_draft, "draft length", 0, MAX_ROWS - 1)
         if len(tokens) + max_new_tokens > self.n_ctx:
             raise ValueError("generation would exceed the context")
-        eos = frozenset(eos_ids)
+        eos = frozenset(_token_ids(eos_ids))
         self.reset()
         t0 = time.perf_counter()
         for i in range(0, len(tokens), self.prefill_batch):
@@ -163,7 +213,7 @@ class WayraMuse:
                 guess = []
                 if k > 0:
                     if proposer is not None:
-                        guess = [int(t) for t in proposer(tokens + out, k)][:k]
+                        guess = _token_ids(islice(proposer(tokens + out, k), k))
                     if not guess and self.has_drafter:
                         guess = self.draft(out[-1], k, p_min)
                 ids = self.decode([out[-1]] + guess, len(guess) + 1)

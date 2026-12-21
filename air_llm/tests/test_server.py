@@ -308,6 +308,8 @@ def test_muse_cli(monkeypatch):
     server._main(['--muse-model', 'target', '--muse-drafter', 'draft', '--muse-prefill-batch', '224'])
     assert opened['path'] == 'target' and opened['drafter'] == 'draft'
     assert opened['prefill_batch'] == 224 and opened['n_draft'] == 3 and opened['closed']
+    server._main(['--muse-model', 'target', '--muse-drafter', 'unused', '--n-draft', '0'])
+    assert opened['drafter'] is None and opened['n_draft'] == 0
     with pytest.raises(SystemExit):
         server._main(['--muse-model', 'target', '--qwen4-trunk', 'wrong'])
 
@@ -350,7 +352,7 @@ def test_muse_http_failures_and_reuse():
             self.attempts += 1
             try:
                 if self.attempts <= 2:
-                    raise RuntimeError('internal details')
+                    raise ValueError('internal details')
                 yield 9
                 if self.attempts == 3:
                     raise TimeoutError('internal details')
@@ -418,6 +420,156 @@ def test_muse_hidden_generation_stops_on_shutdown():
         assert 'hidden' not in response[0][2] and 'inference_failed' in response[0][2]
     finally:
         release.set()
+        srv.shutdown()
+        srv.server_close()
+        client.join()
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_terminal_muse_error_disables_backend(stream, caplog):
+    from airllm.muse_native import WayraMuse
+    from airllm.server import MuseChatBackend
+
+    class FailedGraph:
+        def wmg_reset(self, handle):
+            return 0
+
+        def wmg_decode(self, *args):
+            return 1
+
+        def wmg_needs_reopen(self, handle):
+            return 1
+
+        def wmg_error(self):
+            return b'internal graph details'
+
+        def wmg_close(self, handle):
+            pass
+
+    engine = WayraMuse.__new__(WayraMuse)
+    engine.lib, engine.handle = FailedGraph(), 1
+    engine.n_ctx = engine.prefill_batch = 128
+    backend = MuseChatBackend(engine, MuseVocab(), direct=True)
+    srv = create_server(port=0, model_instance=backend)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f'http://127.0.0.1:{srv.server_port}/v1/'
+    data = {'messages': [{'role': 'user', 'content': 'Hi'}], 'stream': stream}
+    try:
+        assert json.loads(_http_request(url + 'models')[2])['data']
+        status, _, body = _http_request(url + 'chat/completions', data=data)
+        assert status == (200 if stream else 503)
+        assert 'model_unavailable' in body and 'internal graph details' not in body
+        assert ('[DONE]' in body) == stream
+        assert engine.needs_reopen and not backend.available
+        assert 'restart the server' in caplog.text
+        assert not json.loads(_http_request(url + 'models')[2])['data']
+        assert _http_request(url + 'chat/completions', data=data)[0] == 503
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        engine.close()
+
+
+def test_muse_shared_admission_and_request_types():
+    import http.client
+    from airllm.server import MuseChatBackend
+
+    backend = MuseChatBackend(MuseReplay(), MuseVocab())
+    srv = create_server(port=0, model_instance=backend)
+    second = make_handler(backend)
+    assert srv.RequestHandlerClass._infer_lock is second._infer_lock
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    endpoint = f'http://127.0.0.1:{srv.server_port}/v1/chat/completions'
+    data = {'messages': [{'role': 'user', 'content': 'Hi'}]}
+    try:
+        for bad in ({'max_tokens': True}, {'max_tokens': 1.9}, {'max_tokens': '2'},
+                    {'max_completion_tokens': False}, {'stream': 'false'}, {'stream': 1}):
+            assert _http_request(endpoint, data=dict(data, **bad))[0] == 400
+        # Do not send the oversized body: the server must reject its header first.
+        conn = http.client.HTTPConnection(*srv.server_address, timeout=3)
+        conn.request('POST', '/v1/chat/completions', headers={'Content-Length': str(2**20 + 1)})
+        assert conn.getresponse().status == 413
+        conn.close()
+        with second._admission, second._admission:
+            status, _, body = _http_request(endpoint, data=data)
+            assert status == 503 and json.loads(body)['error']['code'] == 'model_busy'
+        assert _http_request(endpoint, data=data)[0] == 200
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_zero_draft_backend_skips_weights(monkeypatch):
+    from airllm import muse_chat, muse_native
+    from airllm.server import MuseChatBackend
+
+    opened = []
+
+    class Stub:
+        def __init__(self, *args, **kwargs):
+            opened.append(args)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(muse_chat, 'MuseTokenizer', Stub)
+    monkeypatch.setattr(muse_native, 'WayraMuse', Stub)
+    for k, path in [(0, None), (3, 'draft')]:
+        backend = MuseChatBackend.from_gguf('target', drafter='draft', n_draft=k)
+        assert opened[-1] == ('target', path)
+        backend.close()
+        assert not backend.available
+
+
+def test_backend_value_error_before_stream_is_not_a_client_error():
+    class Broken:
+        def open_chat_session(self, *args, **kwargs):
+            raise ValueError('internal tokenizer detail')
+
+    srv = create_server(port=0, model_instance=Broken())
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    endpoint = f'http://127.0.0.1:{srv.server_port}/v1/chat/completions'
+    try:
+        for stream in (False, True):
+            data = {'messages': [{'role': 'user', 'content': 'Hi'}], 'stream': stream}
+            status, _, body = _http_request(endpoint, data=data)
+            assert status == 500 and 'internal' not in body
+            assert json.loads(body)['error']['code'] == 'inference_failed'
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_shutdown_drains_queued_request_without_interrupting_other_binding():
+    """A busy generation on another server must not hold this server open."""
+    from airllm.server import MuseChatBackend
+
+    waiting = threading.Event()
+    backend = MuseChatBackend(MuseReplay(), MuseVocab())
+    other = make_handler(backend)
+    srv = create_server(port=0, model_instance=backend)
+    original = srv.RequestHandlerClass._stopping
+
+    def check(handler):
+        if getattr(handler, 'waiting', False):
+            waiting.set()
+        handler.waiting = True
+        return original(handler)
+
+    srv.RequestHandlerClass._stopping = check
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f'http://127.0.0.1:{srv.server_port}/v1/chat/completions'
+    data = {'messages': [{'role': 'user', 'content': 'Hi'}]}
+    responses = []
+    client = threading.Thread(target=lambda: responses.append(_http_request(url, data=data)))
+    try:
+        with other._infer_lock:
+            client.start()
+            assert waiting.wait(2)
+            srv.stopping.set()
+            client.join(2)
+            assert not client.is_alive() and responses[0][0] == 503
+    finally:
         srv.shutdown()
         srv.server_close()
         client.join()

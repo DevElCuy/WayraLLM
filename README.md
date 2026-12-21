@@ -373,7 +373,9 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 - Choose **one** backend per process (`--muse-model` or `--qwen4-trunk`).
   `/v1/models` lists the loaded model. Set `WAYRA_API_KEY` for Bearer auth.
-  Omit `--muse-drafter` for ordinary greedy decoding without DFlash-2.
+  Omit `--muse-drafter` or set `--n-draft 0` for ordinary greedy decoding.
+  Both skip loading the drafter in the server. A `WayraMuse` Python session
+  can still load it once and vary `n_draft` between requests.
 - Text only, one generation at a time, no tools. `stream: false` returns JSON.
   Only `to=user` text is returned. The generation budget includes hidden tokens
   and framing, so a short limit can produce an empty response with `length`.
@@ -381,7 +383,12 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   `--muse-direct` instead supplies the final-answer header; this changes the prompt.
   The server discards malformed recipient headers. Streaming clients should
   ignore SSE comments and treat an `error` event as failure, even after HTTP 200.
+  `stream` must be a JSON boolean; token limits must be positive integers.
+  Requests over 1 MiB receive HTTP 413. Each backend admits up to two POSTs
+  (one generation at a time); extra requests receive HTTP 503 `model_busy`.
   Socket inactivity is limited to 30 seconds; this is not a generation timeout.
+  Shutdown waits for active native calls. Use a process supervisor if you need
+  a hard deadline.
 - The default prompt batch is 128. The optional 224 setting lets a 129–224
   token prompt stream the CPU layers to the GPU once instead of processing
   two batches. It uses extra VRAM and can change rounding. If memory is tight,
@@ -390,7 +397,10 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   directly, chunk by `engine.prefill_batch` (legacy `MAX_BATCH` remains 128).
 - Cancellation resets the sequence on the next request. A native graph failure
   instead requires reopening the engine or restarting the server: cached plans
-  and partially written KV state may no longer be safe to reuse.
+  and partially written KV state may no longer be safe to reuse. The failed
+  model disappears from `/v1/models` and new requests return HTTP 503
+  `model_unavailable`. Close or exhaust `generate_stream()` before starting
+  another generation on the same engine.
 
 ## Example Python Notebook
 

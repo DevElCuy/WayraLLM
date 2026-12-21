@@ -66,6 +66,8 @@ def test_stream_prefill_rollback_and_cancel():
     partial = {}
     stream = engine.generate_stream(range(215), 5, eos_ids=[12], stats=partial)
     assert next(stream) == 12
+    with pytest.raises(RuntimeError, match='already active'):
+        engine.generate([10], 2)
     stream.close()
     assert partial["steps"] == 0 and partial["prefill_s"] >= 0
     assert engine.calls == ['reset', (215, 1)]
@@ -73,6 +75,13 @@ def test_stream_prefill_rollback_and_cancel():
     assert out == [12, 10, 11, 99]
     assert engine.calls[2:] == ['reset', (224, 0), (26, 1), (4, 4), ('rollback', 1)]
     assert stats['accepted'] == 2 and stats['drafted'] == 3
+    with pytest.raises(ValueError, match='token ID'):
+        engine.generate([11.75], 2)
+    with pytest.raises(ValueError, match='token ID'):
+        engine.generate([1], 2, eos_ids=[True])
+    with pytest.raises(ValueError, match='token ID'):
+        engine.generate([1], 5, proposer=lambda *_: [2**32 + 11])
+    assert engine.generate([1], 1)[0] == [12]  # release ownership on exception
 
 
 def test_prompt_lookup_proposer_interface():
@@ -185,6 +194,11 @@ def test_decode_strides_and_session_lifetime():
         assert engine.lib.tokens == view.tolist()
     with pytest.raises(ValueError):
         engine.decode(1)
+    for invalid in (np.array([2**32 + 11], np.int64), [11.75], [0, True], [-1], [m.N_VOCAB]):
+        with pytest.raises(ValueError, match='token ID'):
+            engine.decode(invalid)
+        with pytest.raises(ValueError, match='token ID'):
+            engine.draft(invalid[-1], 1)
     engine.decode(range(m.MAX_BATCH))
     assert len(engine.lib.tokens) == m.DEFAULT_BATCH == 128
     engine.close()
@@ -199,6 +213,7 @@ def test_decode_strides_and_session_lifetime():
 @needs_lib
 def test_native_rejects_null_handle():
     lib = m._load(m._LIB)
+    assert lib.wmg_needs_reopen(None) == 1
     assert lib.wmg_reset(None) != 0
     assert b'closed' in lib.wmg_error()
     assert lib.wmg_rollback(None, 0) != 0
@@ -209,3 +224,25 @@ def test_native_rejects_null_handle():
 def test_empty_drafter_path():
     with pytest.raises(ValueError, match='drafter'):
         m.WayraMuse('unused', drafter='')
+
+
+@needs_lib
+@pytest.mark.skipif(os.environ.get('WAYRA_MUSE_GPU') != '1' or not MODEL_PATH.exists(),
+                    reason='opt-in Muse target test without drafter')
+def test_zero_draft_real_target_and_validation_recovery():
+    from airllm.server import MuseChatBackend
+
+    backend = MuseChatBackend.from_gguf(MODEL_PATH, drafter='/not/loaded.gguf', n_draft=0,
+                                       n_ctx=256, cpu_layers=48, direct=True)
+    try:
+        engine = backend.engine
+        assert not engine.has_drafter
+        with pytest.raises(RuntimeError, match='roll back'):
+            engine.rollback(1)  # ordinary API misuse must not poison the session
+        assert backend.available and not engine.needs_reopen
+        messages = [{'role': 'user', 'content': 'Reply with only the number four in digits.'}]
+        session = backend.open_chat_session(messages, max_tokens=8)
+        assert ''.join(session.chunks).strip() == '4'
+        assert session.finish_reason == 'stop' and engine.stats()['drafts'] == 0
+    finally:
+        backend.close()
