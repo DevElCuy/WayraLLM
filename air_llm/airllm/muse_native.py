@@ -49,7 +49,11 @@ def _load(path):
         ("wmg_truncate", C.c_int, [C.c_void_p, C.c_int64, C.c_int64]),
         ("wmg_stats", None, [C.c_void_p, f64]),
     ):
-        fn = getattr(lib, name)
+        try:
+            fn = getattr(lib, name)
+        except AttributeError:
+            raise RuntimeError(f"{path} is older than this code (it has no {name}); "
+                               "rebuild it with airllm/csrc/build_muse.sh") from None
         fn.restype, fn.argtypes = res, args
     return lib
 

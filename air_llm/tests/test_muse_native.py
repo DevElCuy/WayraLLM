@@ -1,6 +1,7 @@
 """Tests for native Muse Glimmer engine wrapper and proposer hooks."""
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from airllm import muse_native as m
@@ -220,6 +221,19 @@ def test_native_rejects_null_handle():
     assert lib.wmg_decode(None, None, 0, 0, None, None) != 0
     assert lib.wmg_draft(None, 0, 1, 0, None) < 0
     assert lib.wmg_draft_p(None, 0, 1, None, None) < 0
+
+
+def test_stale_library_asks_for_rebuild(monkeypatch):
+    class OldBuild:  # a library built before wmg_truncate existed
+        def __getattr__(self, name):
+            if name == 'wmg_truncate':
+                raise AttributeError(name)
+            return SimpleNamespace()
+
+    monkeypatch.setattr(m.C, 'CDLL', lambda path: OldBuild())
+    with pytest.raises(RuntimeError, match=r'libwayra_muse\.so is older than this code \(it has no wmg_truncate\); '
+                                           r'rebuild it with airllm/csrc/build_muse\.sh'):
+        m._load('/build/libwayra_muse.so')
 
 
 def test_empty_drafter_path():
