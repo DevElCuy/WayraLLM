@@ -259,23 +259,36 @@ class Qwen4ChatBackend:
             self.tokenizer.close()
 
 
+def _log_muse_stats(tokens, stats, prompt_tokens):
+    try:
+        yield from tokens
+    finally:
+        if stats:
+            _LOG.debug('Muse request: %d prompt tokens, %d reused, prefill %.2f s, %d steps',
+                       prompt_tokens, stats.get('reused', 0), stats.get('prefill_s', 0.0), stats.get('steps', 0))
+
+
 class MuseChatBackend:
     """One Muse Glimmer 1.5 text session, serialized by the HTTP handler."""
 
     model_name = 'muse-glimmer-1.5-30b'
 
     def __init__(self, engine, tokenizer, *, n_draft=15, reasoning_effort='low', direct=False,
-                 draft_policy='adaptive', copy_spans=True):
+                 draft_policy='adaptive', copy_spans=True, reuse_cache=True):
         if type(n_draft) is not int or not 0 <= n_draft <= 15:
             raise ValueError('Muse draft length must be 0..15')
         if reasoning_effort not in ('low', 'medium', 'high', 'xhigh'):
             raise ValueError('Unsupported Muse reasoning effort')
         if draft_policy not in ('adaptive', 'fixed') or type(copy_spans) is not bool:
             raise ValueError("Muse draft_policy must be 'adaptive' or 'fixed' and copy_spans a bool")
+        if type(reuse_cache) is not bool:
+            raise ValueError('Muse reuse_cache must be a bool')
         # Adaptive: n_draft is the maximum, 3, 7 or 15 drafter tokens per step.
         # Copy spans: long repeats of the prompt verified in one streamed pass.
         self.draft_policy = draft_policy
         self.copy_spans = copy_spans
+        # Reuse: keep the KV of the prompt prefix shared with the previous request.
+        self.reuse_cache = reuse_cache
         self._infer_lock = threading.Lock()
         self._admission = threading.BoundedSemaphore(2)
         self.engine = engine
@@ -338,10 +351,12 @@ class MuseChatBackend:
         if budget < 1:
             raise _InvalidRequest('No room for generation in the Muse context window')
         session = ChatStreamSession(prompt_tokens=len(ids), chunks=iter(()))
+        stats = {}
         tokens = self.engine.generate_stream(ids, budget, n_draft=self.n_draft,
-                                             eos_ids=self.tokenizer.eog_ids,
-                                             draft_policy=self.draft_policy, copy_spans=self.copy_spans)
-        session.chunks = visible_text(self.tokenizer, tokens, session, self.direct)
+                                             eos_ids=self.tokenizer.eog_ids, stats=stats,
+                                             draft_policy=self.draft_policy, copy_spans=self.copy_spans,
+                                             reuse_cache=self.reuse_cache)
+        session.chunks = visible_text(self.tokenizer, _log_muse_stats(tokens, stats, len(ids)), session, self.direct)
         return session
 
     def close(self):
@@ -793,6 +808,8 @@ def _main(argv: Optional[List[str]] = None) -> int:
                              "fixed: always --n-draft")
     parser.add_argument("--muse-copy-spans", action=argparse.BooleanOptionalAction, default=None,
                         help="Verify long repeats of the prompt in one streamed pass (default: on)")
+    parser.add_argument("--muse-reuse-cache", action=argparse.BooleanOptionalAction, default=None,
+                        help="Reuse the KV of the prompt prefix shared with the previous request (default: on)")
     model.add_argument("--qwen4-trunk", help="Path to Qwen4 trunk GGUF (-00001-of-00002.gguf)")
     parser.add_argument("--qwen4-ple", default=None, help="Optional path to Qwen4 PLE shard (-00002-of-00002.gguf)")
     parser.add_argument("--model-name", help="Model ID exposed on /v1/models")
@@ -829,11 +846,12 @@ def _main(argv: Optional[List[str]] = None) -> int:
             prefill_batch=args.muse_prefill_batch or 128, reasoning_effort=args.muse_effort or 'low',
             direct=args.muse_direct, draft_policy=policy,
             copy_spans=True if args.muse_copy_spans is None else args.muse_copy_spans,
+            reuse_cache=True if args.muse_reuse_cache is None else args.muse_reuse_cache,
         )
     else:
         if (args.muse_drafter or args.muse_cpu_layers is not None or args.muse_prefill_batch
                 or args.muse_direct or args.muse_effort or args.muse_draft_policy
-                or args.muse_copy_spans is not None):
+                or args.muse_copy_spans is not None or args.muse_reuse_cache is not None):
             parser.error("Muse options require --muse-model")
         backend = Qwen4ChatBackend.from_gguf(
             args.qwen4_trunk, ple=args.qwen4_ple, n_ctx=args.n_ctx, threads=args.threads,

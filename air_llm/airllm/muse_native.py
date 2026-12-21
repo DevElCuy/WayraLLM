@@ -46,6 +46,7 @@ def _load(path):
         ("wmg_rollback", C.c_int, [C.c_void_p, C.c_int]),
         ("wmg_draft", C.c_int, [C.c_void_p, C.c_int32, C.c_int, C.c_float, i32]),
         ("wmg_draft_p", C.c_int, [C.c_void_p, C.c_int32, C.c_int, i32, f32]),
+        ("wmg_truncate", C.c_int, [C.c_void_p, C.c_int64, C.c_int64]),
         ("wmg_stats", None, [C.c_void_p, f64]),
     ):
         fn = getattr(lib, name)
@@ -116,6 +117,10 @@ class WayraMuse:
     do not mix them with active generation. Use only one session per 4 GiB GPU.
     """
 
+    # Token ids whose KV the session holds, or None if unknown (see _forget and _resume).
+    _cached = None
+    _suspended = _touched = False
+
     def __init__(self, model, drafter=None, *, n_ctx=2048, threads=6, cpu_layers=47, fast_kernel=True,
                  plugins=_PLUGINS, lib=_LIB, prefill_batch=DEFAULT_BATCH):
         self.handle = None
@@ -155,13 +160,22 @@ class WayraMuse:
             raise RuntimeError("Muse session is closed")
         return self.handle
 
+    def _forget(self):
+        # The session no longer matches a known token list. A stream suspended
+        # at a yield (someone else is calling in) must not record one either.
+        self._cached = None
+        self._touched = self._touched or self._suspended
+
     def reset(self):
         handle = self._session()
+        self._forget()
         self._check(self.lib.wmg_reset(handle))
+        self._cached = []
 
     def decode(self, tokens, rows=1, logits=False):
         """Append up to prefill_batch tokens; return the greedy ids (and logits) of the last `rows` positions."""
         handle = self._session()
+        self._forget()
         # Validate before narrowing; the ABI needs a contiguous int32 array.
         t = np.array(_token_ids(tokens), dtype=np.int32)
         if not 1 <= len(t) <= self.prefill_batch:
@@ -177,6 +191,7 @@ class WayraMuse:
     def rollback(self, n):
         """Drop the last n tokens of the most recent batch."""
         handle = self._session()
+        self._forget()
         n = _integer(n, "rollback count", 0, self.prefill_batch)
         self._check(self.lib.wmg_rollback(handle, n))
 
@@ -206,6 +221,7 @@ class WayraMuse:
     def verify_ids(self, tokens):
         """Append STREAM_MIN..prefill_batch tokens in one streamed pass; return the greedy id after each position."""
         handle = self._session()
+        self._forget()
         t = np.array(_token_ids(tokens), dtype=np.int32)
         if not STREAM_MIN <= len(t) <= self.prefill_batch:
             raise ValueError(f"verify_ids needs {STREAM_MIN}..{self.prefill_batch} tokens")
@@ -223,6 +239,32 @@ class WayraMuse:
         best = max(lengths, key=lambda n: (1 + reach[:n].sum()) / (_VERIFY_MS[n + 1] + _DRAFT_MS))
         return guess[:min(best, left)]
 
+    def _resume(self, tokens):
+        """Keep the session's longest prefix of `tokens`, or reset; return the number of tokens kept.
+
+        The last prompt token is always decoded again, to predict the first output.
+        """
+        cached, self._cached = self._cached, None
+        keep, limit = 0, min(len(cached or ()), len(tokens) - 1)
+        while keep < limit and cached[keep] == tokens[keep]:
+            keep += 1
+        if keep:
+            rc = self.lib.wmg_truncate(self._session(), len(cached), keep)
+            if rc < 0:
+                self._check(rc)
+            if rc == 1:
+                return keep
+        self.reset()
+        return 0
+
+    def _emit(self, token):
+        # Calls made while the consumer holds the stream mark it as touched.
+        self._suspended = True
+        try:
+            yield token
+        finally:
+            self._suspended = False
+
     def stats(self):
         handle = self._session()
         v = np.zeros(len(_STATS))
@@ -230,24 +272,28 @@ class WayraMuse:
         return dict(zip(_STATS, v.tolist()))
 
     def generate(self, tokens, max_new_tokens, *, n_draft=3, p_min=0.0, proposer=None, eos_ids=(),
-                 draft_policy="fixed", copy_spans=False):
-        """Greedy generation from an empty context. Returns (token ids, stats).
+                 draft_policy="fixed", copy_spans=False, reuse_cache=False):
+        """Greedy generation. Returns (token ids, stats).
 
         `proposer(history, k)` may return up to k guesses; the DFlash-2 drafter is used when it returns none.
         draft_policy="adaptive" treats n_draft as the maximum and picks 3, 7 or 15 drafter tokens per step
         (p_min is then unused). copy_spans=True verifies long repeats of earlier context in one streamed pass.
+        reuse_cache=True keeps the KV of the longest prefix the prompt shares with what the session holds
+        (the previous prompt and output, unless low-level calls intervened) and prefills only the rest.
+        Prefill batches then differ from a fresh request, so near-tie tokens can differ.
         """
         stats = {}
         stream = self.generate_stream(tokens, max_new_tokens, n_draft=n_draft, p_min=p_min,
                                       proposer=proposer, eos_ids=eos_ids, stats=stats,
-                                      draft_policy=draft_policy, copy_spans=copy_spans)
+                                      draft_policy=draft_policy, copy_spans=copy_spans,
+                                      reuse_cache=reuse_cache)
         return list(stream), stats
 
     def generate_stream(self, tokens, max_new_tokens, *, n_draft=3, p_min=0.0, proposer=None,
-                        eos_ids=(), stats=None, draft_policy="fixed", copy_spans=False):
+                        eos_ids=(), stats=None, draft_policy="fixed", copy_spans=False, reuse_cache=False):
         """Yield only verified IDs, including EOG. Closing stops further work.
 
-        The next request resets state even after cancellation. Optional timings
+        A closed stream keeps what it committed, for reuse_cache. Optional timings
         include consumer delays; use generate() for engine measurements.
         Stats are published on exhaustion or close after the first ID. Native
         counters include all work of the last verification batch.
@@ -259,12 +305,12 @@ class WayraMuse:
             raise RuntimeError("Muse generation already active; close or exhaust the stream first")
         try:
             yield from self._generate(tokens, max_new_tokens, n_draft, p_min, proposer, eos_ids, stats,
-                                      draft_policy, copy_spans)
+                                      draft_policy, copy_spans, reuse_cache)
         finally:
             lock.release()
 
     def _generate(self, tokens, max_new_tokens, n_draft, p_min, proposer, eos_ids, stats,
-                  draft_policy="fixed", copy_spans=False):
+                  draft_policy="fixed", copy_spans=False, reuse_cache=False):
         tokens = _token_ids(tokens)
         if not tokens:
             raise ValueError("expected a non-empty prompt")
@@ -272,16 +318,22 @@ class WayraMuse:
         n_draft = _integer(n_draft, "draft length", 0, MAX_ROWS - 1)
         if draft_policy not in ("fixed", "adaptive"):
             raise ValueError("draft_policy must be 'fixed' or 'adaptive'")
-        if not isinstance(copy_spans, bool):
-            raise ValueError("copy_spans must be a bool")
+        if not isinstance(copy_spans, bool) or not isinstance(reuse_cache, bool):
+            raise ValueError("copy_spans and reuse_cache must be bools")
         if len(tokens) + max_new_tokens > self.n_ctx:
             raise ValueError("generation would exceed the context")
         eos = frozenset(_token_ids(eos_ids))
-        self.reset()
+        self._touched = False
+        if reuse_cache:
+            start = self._resume(tokens)
+        else:
+            self.reset()
+            start = 0
         t0 = time.perf_counter()
-        for i in range(0, len(tokens), self.prefill_batch):
+        for i in range(start, len(tokens), self.prefill_batch):
             chunk = tokens[i:i + self.prefill_batch]
             ids = self.decode(chunk, int(i + len(chunk) == len(tokens)))
+        kv = list(tokens)  # what the session holds: the prompt, then each step's anchor and accepted guesses
         out = [ids[-1]]
         t1 = time.perf_counter()
         before = self.stats() if stats is not None else None
@@ -289,7 +341,7 @@ class WayraMuse:
         history = tokens + out
         lookup = _CopySpans(history) if copy_spans else None
         try:
-            yield out[0]
+            yield from self._emit(out[0])
             while len(out) < max_new_tokens and out[-1] not in eos:
                 left = max_new_tokens - len(out) - 1
                 guess, span = [], False
@@ -309,6 +361,8 @@ class WayraMuse:
                 while m < len(guess) and guess[m] == ids[m]:
                     m += 1
                 self.rollback(len(guess) - m)
+                kv.append(out[-1])
+                kv.extend(guess[:m])
                 steps += 1
                 drafted += len(guess)
                 accepted += m
@@ -318,19 +372,25 @@ class WayraMuse:
                 for t in ids[:m + 1]:
                     out.append(t)
                     history.append(t)
-                    yield t
+                    yield from self._emit(t)
                     if t in eos or len(out) == max_new_tokens:
                         break
+        except GeneratorExit:
+            self._cached = None if self._touched else kv
+            raise
+        else:
+            self._cached = None if self._touched else kv
         finally:
             if stats is not None and getattr(self, 'handle', True) is not None:
                 t2 = time.perf_counter()
                 stats.update({key: value - before[key] for key, value in self.stats().items()})
-                stats.update(prefill_s=t1 - t0, decode_s=t2 - t1, steps=steps,
+                stats.update(prefill_s=t1 - t0, decode_s=t2 - t1, steps=steps, reused=start,
                              drafted=drafted, accepted=accepted, spans=spans, span_accepted=span_accepted,
                              decode_tok_s=(len(out) - 1) / (t2 - t1) if len(out) > 1 else 0.0,
                              acceptance=accepted / drafted if drafted else 0.0)
 
     def close(self):
+        self._cached = None
         if getattr(self, "handle", None):
             self.lib.wmg_close(self.handle)
             self.handle = None

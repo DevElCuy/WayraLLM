@@ -388,6 +388,22 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   (its defaults stay fixed and off); `MuseChatBackend` uses the server defaults.
   Greedy text can still differ where the top two tokens nearly tie, since the
   CPU kernel for 8+ rows and the GPU pass round differently.
+- The server keeps its cache between requests. A request prefills only the
+  tokens after the longest prefix it shares with the previous one (that
+  request's prompt and answer). In a chat, the earlier messages are reused and
+  the previous answer is prefilled again, since only its visible text comes
+  back. On the RX 6400, a follow-up to a 784-token code question reused 785 of
+  888 tokens and its prefill took 3.6 s instead of 25.0 s. Reuse needs
+  identical tokens. The date and effort setting sit at the top of the prompt,
+  so a new day, another effort or another conversation starts almost fresh.
+  With `--n-ctx` above 2048, a conversation past about 2,200 tokens is
+  prefilled from scratch whenever the previous answer, hidden part included,
+  ran over about 110 tokens (at the default prefill batch): the sliding-window
+  cache has already overwritten what reuse needs. Prefill batches differ from
+  a fresh request, so near-tie tokens can differ. `--no-muse-reuse-cache`
+  always starts fresh; use it if clients who share a server should not be able
+  to tell from response times what others sent. In Python, pass
+  `reuse_cache=True` to `generate()`.
 - Text only, one generation at a time, no tools. `stream: false` returns JSON.
   Only `to=user` text is returned. The generation budget includes hidden tokens
   and framing, so a short limit can produce an empty response with `length`.
@@ -407,12 +423,12 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   use 128 or increase `--muse-cpu-layers` (up to 52). The Python equivalent is
   `WayraMuse(..., cpu_layers=48, prefill_batch=224)`. When calling `decode`
   directly, chunk by `engine.prefill_batch` (legacy `MAX_BATCH` remains 128).
-- Cancellation resets the sequence on the next request. A native graph failure
-  instead requires reopening the engine or restarting the server: cached plans
-  and partially written KV state may no longer be safe to reuse. The failed
-  model disappears from `/v1/models` and new requests return HTTP 503
-  `model_unavailable`. Close or exhaust `generate_stream()` before starting
-  another generation on the same engine.
+- A cancelled request keeps what it computed for the next request. A native
+  graph failure instead requires reopening the engine or restarting the
+  server: cached plans and partially written KV state may no longer be safe to
+  reuse. The failed model disappears from `/v1/models` and new requests return
+  HTTP 503 `model_unavailable`. Close or exhaust `generate_stream()` before
+  starting another generation on the same engine.
 
 ## Example Python Notebook
 

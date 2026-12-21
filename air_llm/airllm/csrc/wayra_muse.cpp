@@ -882,6 +882,19 @@ struct Engine {
         if (n < 0 || n > last) fail("can only roll back tokens of the last batch");
         n_past -= n; last -= n;
     }
+    // keeps the first `keep` positions, for reuse by a later request. `expected` is the caller's record of n_past.
+    // False (nothing changed) if a cell that position `keep` can attend to was overwritten since: the caller resets.
+    // Cells of later positions stay; the causal mask hides them and decoding rewrites each before it is read.
+    bool truncate(int64_t expected, int64_t keep) {
+        if (expected != n_past) fail("cached length does not match the session");
+        if (keep < 0 || keep > n_past) fail("bad truncation");
+        for (int64_t p = std::max<int64_t>(0, keep - WINDOW + 1); p < keep; ++p)
+            if (ring_pos[p % ring] != p || (has_draft && dring_pos[p % ring] != p)) return false;
+        for (int64_t p = 0; p < keep; ++p)
+            if (full_pos[p] != p) return false;
+        n_past = keep; last = 0;
+        return true;
+    }
     // proposes up to k tokens that follow `anchor`, the token at position n_past that has not been decoded yet
     int draft(int32_t anchor, int k, float p_min, int32_t * out) {
         if (!has_draft) fail("no drafter was loaded");
@@ -987,6 +1000,10 @@ int wmg_decode(void * h, const int32_t * tok, int n, int rows, int32_t * ids, fl
     GUARD(1, session(h).decode(tok, n, rows, ids, logits); return 0;)
 }
 int wmg_rollback(void * h, int n) { GUARD(1, session(h).rollback(n); return 0;) }
+// 1: the session now holds its first `keep` positions; 0: not possible, nothing changed (reset instead); -1: error
+int wmg_truncate(void * h, int64_t expected, int64_t keep) {
+    GUARD(-1, return session(h).truncate(expected, keep) ? 1 : 0;)
+}
 // greedy draft of k tokens plus the drafter's top probability at each step (no early stop)
 int wmg_draft_p(void * h, int32_t anchor, int k, int32_t * out, float * probs) {
     GUARD(-1, auto & e = session(h); e.dprobs = probs; int n = -1;

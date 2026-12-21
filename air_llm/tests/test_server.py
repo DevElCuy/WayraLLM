@@ -1,5 +1,6 @@
 import inspect
 import json
+import logging
 from pathlib import Path
 import threading
 import urllib.error
@@ -239,15 +240,28 @@ class MuseVocab:
 class MuseReplay:
     n_ctx = 14
 
-    def generate_stream(self, prompt, budget, *, n_draft, eos_ids, draft_policy, copy_spans):
+    def generate_stream(self, prompt, budget, *, n_draft, eos_ids, stats, draft_policy, copy_spans, reuse_cache):
         assert prompt == [10, 11, 12] and budget <= 11
         assert n_draft == 15 and eos_ids == (99,)
-        assert draft_policy == 'adaptive' and copy_spans is True
+        assert draft_policy == 'adaptive' and copy_spans is True and reuse_cache is True
         self.closed = False
         try:
             yield from [4, 2, 5, 3, 1, 6, 2, 7, 8, 9, 99][:budget]
         finally:
+            stats.update(reused=2, prefill_s=0.25, steps=4)
             self.closed = True
+
+
+def test_muse_request_logs_cache_reuse(caplog):
+    from airllm.server import MuseChatBackend
+
+    backend = MuseChatBackend(MuseReplay(), MuseVocab())
+    with caplog.at_level(logging.DEBUG, logger='airllm.server'):
+        session = backend.open_chat_session([{'role': 'user', 'content': 'Hi'}], max_tokens=11)
+        assert ''.join(session.chunks) == 'ñ!'
+    assert 'Muse request: 3 prompt tokens, 2 reused, prefill 0.25 s, 4 steps' in caplog.text
+    with pytest.raises(ValueError, match='reuse_cache'):
+        MuseChatBackend(MuseReplay(), MuseVocab(), reuse_cache=1)
 
 
 def test_muse_http_and_streaming():
@@ -309,14 +323,17 @@ def test_muse_cli(monkeypatch):
     server._main(['--muse-model', 'target', '--muse-drafter', 'draft', '--muse-prefill-batch', '224'])
     assert opened['path'] == 'target' and opened['drafter'] == 'draft'
     assert opened['prefill_batch'] == 224 and opened['n_draft'] == 15 and opened['closed']
-    assert opened['draft_policy'] == 'adaptive' and opened['copy_spans'] is True
-    server._main(['--muse-model', 'target', '--muse-drafter', 'unused', '--n-draft', '0'])
+    assert opened['draft_policy'] == 'adaptive' and opened['copy_spans'] is True and opened['reuse_cache'] is True
+    server._main(['--muse-model', 'target', '--muse-drafter', 'unused', '--n-draft', '0', '--no-muse-reuse-cache'])
+    assert opened['reuse_cache'] is False
     assert opened['drafter'] is None and opened['n_draft'] == 0
     server._main(['--muse-model', 'target', '--muse-drafter', 'draft', '--muse-draft-policy', 'fixed',
                   '--no-muse-copy-spans'])
     assert opened['n_draft'] == 3 and opened['draft_policy'] == 'fixed' and opened['copy_spans'] is False
     with pytest.raises(SystemExit):
         server._main(['--qwen4-trunk', 'trunk', '--muse-draft-policy', 'fixed'])
+    with pytest.raises(SystemExit):
+        server._main(['--qwen4-trunk', 'trunk', '--no-muse-reuse-cache'])
     with pytest.raises(SystemExit):
         server._main(['--muse-model', 'target', '--qwen4-trunk', 'wrong'])
 
