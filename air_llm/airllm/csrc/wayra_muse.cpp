@@ -1,9 +1,9 @@
 // WayraLLM native engine for Muse Glimmer 1.5 30B (GGUF arch "muse-glimmer") with its DFlash-2 drafter.
 //
 // The first `n_cpu` layers run on the CPU straight from the mapped file; the rest, the output head and the drafter run
-// on the GPU. Several tokens are verified per pass, so the CPU kernel unpacks each weight block once for up to four
-// tokens. KV caches are rings indexed by position: a rejected token is masked by position and overwritten later, which
-// makes rollback free.
+// on the GPU. Several tokens are verified per pass, so the CPU kernels unpack each weight block once for up to four
+// tokens and each K/V cell once for all of them. KV caches are rings indexed by position: a rejected token is masked by
+// position and overwritten later, which makes rollback free.
 //
 // Prompt batches take another path: the GPU also evaluates the CPU layers, with their weights copied into a small
 // staging area one part of a layer at a time.
@@ -15,6 +15,7 @@
 #include "ggml-cpu.h"
 #include "gguf.h"
 #include "llama.h"
+#include "muse_attention.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -315,6 +316,20 @@ static void op_mul(ggml_tensor * dst, int, int nth, void * ud) {
     if (m.done.fetch_add(1) == nth - 1) { m.done.store(0); m.next.store(0); }
 }
 
+// CPU attention: one op computes a share per thread, the next merges them (ggml waits for all threads between ops).
+static void op_attn_share(ggml_tensor * dst, int ith, int nth, void *) {
+    const auto * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * m = dst->src[3];
+    GGML_ASSERT(nth <= dst->ne[3] && m->ne[1] <= gqa::MAX_ROWS);
+    gqa::partial(static_cast<const float *>(q->data), static_cast<const uint16_t *>(k->data), static_cast<const uint16_t *>(v->data),
+                 static_cast<const uint16_t *>(m->data), nullptr, m->ne[0], int(m->ne[1]), 1.0f / std::sqrt(float(HEAD)), ith, nth,
+                 reinterpret_cast<float *>(static_cast<char *>(dst->data) + ith * dst->nb[3]));
+}
+static void op_attn_merge(ggml_tensor * dst, int ith, int nth, void *) {
+    const auto * p = dst->src[0];
+    const int64_t n = p->ne[1] * p->ne[2];
+    gqa::merge(static_cast<const float *>(p->data), nth, n, n * ith / nth, n * (ith + 1) / nth, static_cast<float *>(dst->data));
+}
+
 // ---------------------------------------------------------------- engine
 struct Seg { ggml_context * ctx = nullptr; ggml_cgraph * g = nullptr; };
 struct Plan {
@@ -346,7 +361,8 @@ struct Engine {
     std::map<std::string, ggml_tensor *> w, cw, dw;
     int n_cpu, n_ctx, batch_cap;
     int64_t ring;                      // cells of the sliding caches
-    bool fast, has_draft;
+    bool fast, has_draft;              // fast: our CPU kernels, otherwise ggml's
+    int n_threads = 0;
 
     Side G, H;                         // GPU, host
     ggml_tensor * h_in, * h_out, * h_tap;                                  // host
@@ -385,6 +401,7 @@ struct Engine {
         if (ctx < 1 || ctx > 131072) fail("context must be 1..131072");
         if (cpu_layers < 1 || cpu_layers > NLAYER) fail("CPU layers must be 1..52");
         if (threads < 1 || threads > 64) fail("bad thread count");
+        n_threads = threads;
         if (batch_cap < 128 || batch_cap > TMAX) fail("prefill batch must be 128..224");
         // A batch writes all its rows before attention. Preserve the entire
         // previous window even if every candidate is subsequently rejected.
@@ -609,6 +626,13 @@ struct Engine {
             return ggml_permute(c, ggml_view_3d(c, t, HEAD, heads_kv, nkv, HEAD * ggml_type_size(t->type), t->nb[1], 0), 0, 2, 1, 3);
         };
         auto * m = ggml_view_2d(c, mask, nkv, T, nkv * sizeof(ggml_fp16_t), 0);
+        if (be == cpu && fast) {
+            static_assert(HEAD == gqa::D && NHEAD == gqa::NQ && NKV == gqa::NKV && STREAM_MIN <= gqa::MAX_ROWS, "attention geometry");
+            if (!ggml_is_contiguous(q) || kc->type != GGML_TYPE_F16 || vc->type != GGML_TYPE_F16 || heads_kv != NKV) fail("unexpected attention layout");
+            ggml_tensor * in[] = {q, ggml_view_2d(c, kc, kc->ne[0], nkv, kc->nb[1], 0), ggml_view_2d(c, vc, vc->ne[0], nkv, vc->nb[1], 0), m};
+            auto * share = ggml_custom_4d(c, GGML_TYPE_F32, gqa::PART, NHEAD, T, n_threads, in, 4, op_attn_share, GGML_N_TASKS_MAX, nullptr);
+            return ggml_custom_4d(c, GGML_TYPE_F32, HEAD * NHEAD, T, 1, 1, &share, 1, op_attn_merge, GGML_N_TASKS_MAX, nullptr);
+        }
         auto * y = ggml_flash_attn_ext(c, ggml_permute(c, q, 0, 2, 1, 3), kv(kc), kv(vc), m, 1.0f / std::sqrt(float(HEAD)), 0.0f, 0.0f);
         if (!ggml_backend_supports_op(be, y)) fail("flash attention is not supported by this backend");
         return ggml_reshape_2d(c, y, HEAD * NHEAD, T);
@@ -993,6 +1017,15 @@ llama_model * wmg_vocab_open(const char * path) {
 // Inspect on error, without resetting or attempting to reuse a failed graph.
 int wmg_needs_reopen(void * h) {
     return !h || static_cast<wmg::Engine *>(h)->needs_reopen;
+}
+// The CPU attention on its own, computed in `shares` parts, for tests. Layouts are described in muse_attention.hpp.
+void wmg_attention(const float * q, const uint16_t * k, const uint16_t * v, const uint16_t * mask, const int32_t * cells,
+                   int64_t n, int rows, int shares, float * out) {
+    const int64_t queries = int64_t(rows) * gqa::NQ;
+    std::vector<float> part(shares * queries * gqa::PART);
+    for (int i = 0; i < shares; ++i)
+        gqa::partial(q, k, v, mask, cells, n, rows, 1.0f / std::sqrt(float(gqa::D)), i, shares, part.data() + i * queries * gqa::PART);
+    gqa::merge(part.data(), shares, queries, 0, queries, out);
 }
 void wmg_close(void * h) { delete static_cast<wmg::Engine *>(h); }
 int wmg_reset(void * h) { GUARD(1, session(h).reset(); return 0;) }
