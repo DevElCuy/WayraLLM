@@ -398,6 +398,11 @@ def text_ids(rng, n):
     return [rng.randrange(1000, 60000) for _ in range(n)]
 
 
+def same_draft(a, b):
+    # The GPU drafter repeats its tokens, but the last bits of its probabilities vary between identical calls.
+    return a[0] == b[0] and a[1] == pytest.approx(b[1], rel=0, abs=1e-5)
+
+
 @needs_gpu
 def test_gpu_truncate_matches_rollback():
     # The same 200 positions reached by rollback within the last batch (trusted) and by truncating
@@ -422,7 +427,7 @@ def test_gpu_truncate_matches_rollback():
             _, lg = e.decode(probe, 1, logits=True)
             e.rollback(len(probe))
             assert np.isfinite(lg).all() and np.array_equal(lg[0], ref)
-        assert e.draft_p(hist[200], 7) == draft
+        assert same_draft(e.draft_p(hist[200], 7), draft)
 
 
 @needs_gpu
@@ -449,7 +454,7 @@ def test_gpu_truncate_after_ring_wrap():
         def same_as_before():
             _, lg = e.decode(probe, 1, logits=True)
             e.rollback(len(probe))
-            return np.isfinite(lg).all() and np.array_equal(lg[0], ref) and e.draft_p(hist[2230], 7) == draft
+            return np.isfinite(lg).all() and np.array_equal(lg[0], ref) and same_draft(e.draft_p(hist[2230], 7), draft)
 
         assert same_as_before()
         # Errors change nothing and leave the session usable (the server would otherwise go unavailable).
