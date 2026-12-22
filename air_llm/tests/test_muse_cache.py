@@ -1,7 +1,7 @@
 """KV reuse across Muse requests, against a fake native library that mirrors the engine's sequence state.
 
-The fake keeps n_past, the last batch and ring cells (position % ring) like wayra_muse.cpp, applies the same
-truncation check, and fails loudly if a position is ever read from a cell it does not own. Its toy model
+The fake keeps n_past, the last batch, ring cells (position % ring) and the rows saved from them like
+wayra_muse.cpp, applies the same truncation check, and fails loudly if a position is ever read from a cell it does not own. Its toy model
 mostly copies the oldest token it can see, so a token held in the wrong cell reaches the output; every
 reuse result is compared with a fresh run.
 """
@@ -17,8 +17,8 @@ V, W, EOS = 50, 32, 7      # toy vocabulary, attention window, an end token used
 
 
 class FakeLib:
-    def __init__(self, n_ctx=4096, batch=128):
-        self.n_ctx = n_ctx
+    def __init__(self, n_ctx=4096, batch=128, history=4096):
+        self.n_ctx, self.history = n_ctx, history   # history: how many overwritten positions are kept
         self.ring = min(n_ctx + batch, W + batch)   # as the engine: min(pad(n_ctx + batch), WINDOW + batch)
         self.refused, self.fail_after, self.err = 0, None, b''
         self.calls = []
@@ -45,8 +45,18 @@ class FakeLib:
         self.calls.append(('reset',))
         self.cells = [(-1, None)] * self.ring
         self.dpos = [-1] * self.ring
+        self.saved, self.dsaved = {}, {}            # slot -> (position, token) and slot -> position
         self.n_past = self.last = 0
         return 0
+
+    def _save(self, n, target):
+        for p in range(self.n_past, self.n_past + n):
+            pos, tok = self.cells[p % self.ring]
+            if self.history and target and 0 <= pos < self.n_past:
+                self.saved[pos % self.history] = (pos, tok)
+            pos = self.dpos[p % self.ring]
+            if self.history and 0 <= pos < self.n_past:
+                self.dsaved[pos % self.history] = pos
 
     def wmg_decode(self, h, tok, n, rows, ids, logits):
         if self.fail_after is not None:
@@ -58,6 +68,7 @@ class FakeLib:
         self.calls.append(('decode', toks, rows))
         assert self.n_past + n <= self.n_ctx
         p0 = self.n_past
+        self._save(n, True)
         for i, t in enumerate(toks):                # the whole batch is written before anything is read
             self.cells[(p0 + i) % self.ring] = (p0 + i, t)
             self.dpos[(p0 + i) % self.ring] = p0 + i
@@ -80,9 +91,17 @@ class FakeLib:
             self.err = b'cached length does not match the session'
             return -1
         for p in range(max(0, keep - W + 1), keep):
-            if self.cells[p % self.ring][0] != p or self.dpos[p % self.ring] != p:
+            slot = p % self.history if self.history else None
+            if (self.cells[p % self.ring][0] != p and self.saved.get(slot, (-1,))[0] != p) or \
+                    (self.dpos[p % self.ring] != p and self.dsaved.get(slot, -1) != p):
                 self.refused += 1
                 return 0
+        for p in range(max(0, keep - W + 1), keep):
+            if self.cells[p % self.ring][0] != p:
+                self.cells[p % self.ring] = self.saved[p % self.history]
+            self.dpos[p % self.ring] = p
+        self.saved = {k: v for k, v in self.saved.items() if v[0] < keep}
+        self.dsaved = {k: v for k, v in self.dsaved.items() if v < keep}
         self.n_past, self.last = keep, 0
         return 1
 
@@ -95,6 +114,7 @@ class FakeLib:
             extra[p0 + i + 1] = out[i] = t
             if probs is not None:
                 probs[i] = 0.9
+        self._save(k + 1, False)
         for i in range(k + 1):                      # the engine's drafter writes scratch cells too
             self.dpos[(p0 + i) % self.ring] = p0 + i
         return k
@@ -119,9 +139,9 @@ class FakeLib:
         pass
 
 
-def engine(n_ctx=4096, drafter=True):
+def engine(n_ctx=4096, drafter=True, history=4096):
     e = m.WayraMuse.__new__(m.WayraMuse)
-    e.handle, e.lib, e.needs_reopen = 1, FakeLib(n_ctx), False
+    e.handle, e.lib, e.needs_reopen = 1, FakeLib(n_ctx, history=history), False
     e.n_ctx, e.prefill_batch, e.has_drafter = n_ctx, 128, drafter
     return e
 
@@ -257,9 +277,21 @@ def test_native_error_drops_the_record():
     assert since(e.lib, mark)[0] == ('reset',) and out3 == fresh(p2, 30, **KW)
 
 
-def test_ring_wrap_refuses_old_prefixes_and_accepts_recent_ones():
+def test_long_replies_can_be_cut_off_after_the_ring_wrapped():
+    # A chat: the client drops each reply's hidden start, so every request diverges where the last reply began.
+    rng = random.Random(15)
+    e, prompt = engine(), tokens(rng, 300)
+    for turn in range(6):
+        out, st = e.generate(prompt, 200, reuse_cache=True, **KW)
+        assert out == fresh(prompt, 200, **KW) and e.lib.refused == 0
+        assert st['reused'] == (len(prompt) - added if turn else 0)
+        extra = [(out[0] + 1) % V] + out[60:] + tokens(rng, 20)
+        added, prompt = len(extra), prompt + extra
+
+
+def test_ring_wrap_refuses_lost_prefixes_and_accepts_recent_ones():
     rng = random.Random(8)
-    e, p1 = engine(), tokens(rng, 300)              # ring is W + 128 = 160 cells, so it has wrapped
+    e, p1 = engine(history=16), tokens(rng, 300)    # ring is W + 128 = 160 cells, so it has wrapped
     out1, _ = e.generate(p1, 40, reuse_cache=True, **KW)
     record = e._cached
     p2 = p1[:20] + tokens(rng, 10)
@@ -275,18 +307,21 @@ def test_ring_wrap_refuses_old_prefixes_and_accepts_recent_ones():
     assert st3['reused'] == len(record) - 10 and e.lib.refused == 1 and out3 == fresh(p3, 20, **KW)
 
 
-def test_window_bound_is_exact():
-    # After 300 + 40 positions in 160 cells, the oldest position still in its cell is n_past - 160.
+@pytest.mark.parametrize('history', [0, 50])
+def test_window_bound_is_exact(history):
+    # After 300 + 40 positions in 160 cells, the oldest position still in its cell is n_past - 160,
+    # and the `history` positions before that one were saved.
     rng = random.Random(9)
-    e, p1 = engine(), tokens(rng, 300)
+    e, p1 = engine(history=history), tokens(rng, 300)
     e.generate(p1, 40, reuse_cache=True, n_draft=0)
     n = e.lib.n_past
     oldest = n - e.lib.ring
     lib = e.lib
     assert lib.cells[oldest % lib.ring][0] == oldest and lib.cells[(oldest - 1) % lib.ring][0] != oldest - 1
-    state = (list(lib.cells), list(lib.dpos), lib.n_past, lib.last)
+    oldest -= history
+    state = (list(lib.cells), list(lib.dpos), dict(lib.saved), dict(lib.dsaved), lib.n_past, lib.last)
     assert lib.wmg_truncate(None, n, oldest + W - 1) == 1          # its window starts at `oldest`
-    lib.cells, lib.dpos, lib.n_past, lib.last = state
+    lib.cells, lib.dpos, lib.saved, lib.dsaved, lib.n_past, lib.last = state
     assert lib.wmg_truncate(None, n, oldest + W - 2) == 0          # its window would need oldest - 1
 
 
@@ -323,9 +358,10 @@ def test_reuse_cache_must_be_bool():
         engine().generate([1, 2], 2, reuse_cache=1)
 
 
-def test_randomized_requests_match_fresh_runs():
+@pytest.mark.parametrize('history', [0, 100, 4096])    # nothing, some and everything saved from the ring
+def test_randomized_requests_match_fresh_runs(history):
     rng = random.Random(20261221)
-    e = engine()
+    e = engine(history=history)
     seen = dict.fromkeys(['reused', 'cancel', 'error', 'touched', 'between', 'spans', 'beyond_eos'], 0)
     last = []
     for _ in range(220):
@@ -382,7 +418,7 @@ def test_randomized_requests_match_fresh_runs():
             e.rollback(0) if rng.random() < 0.5 else e.decode([rng.randrange(V)], 0)
             assert e._cached is None
             seen['between'] += 1
-    assert all(seen.values()) and e.lib.refused, (seen, e.lib.refused)
+    assert all(seen.values()) and (e.lib.refused > 0) == (history < 4096), (seen, e.lib.refused)
 
 
 # ---- real engine (opt-in): WAYRA_MUSE_GPU=1
@@ -432,36 +468,43 @@ def test_gpu_truncate_matches_rollback():
 
 @needs_gpu
 def test_gpu_truncate_after_ring_wrap():
-    # n_ctx 4096: the sliding ring has 2048 + 128 = 2176 cells. After 2300 positions, cells 0..123 hold
-    # positions 2176..2299, so a kept prefix is usable only if its window starts at 124 or later
-    # (keep >= 2171). All 52 layers on the CPU keep VRAM low at this context.
+    # n_ctx 4096: the sliding ring has 2048 + 128 = 2176 cells, so 2700 positions overwrite cells 0..523 and
+    # both cuts below need saved rows. Each must give the same bits as before the later positions existed.
     import numpy as np
     rng = random.Random(13)
-    hist, probe = [200000] + text_ids(rng, 2299), text_ids(rng, 5)
-    with m.WayraMuse(MODEL, DRAFTER, cpu_layers=52, n_ctx=4096) as e:
-        e.reset()
-        for i in range(0, 2240, 128):
-            e.decode(hist[i:min(i + 128, 2240)], 0)
-        e.rollback(10)                                            # trusted: 2230 positions
-        ref = e.decode(probe, 1, logits=True)[1][0].copy()
-        e.rollback(len(probe))
-        draft = e.draft_p(hist[2230], 7)
-        e.decode(hist[2230:], 0)                                  # to 2300: the ring has wrapped
+    hist, probes = [200000] + text_ids(rng, 2699), (text_ids(rng, 5), text_ids(rng, 40))   # CPU and streamed passes
+    with m.WayraMuse(MODEL, DRAFTER, cpu_layers=48, n_ctx=4096) as e:
         trunc = e.lib.wmg_truncate
-        assert trunc(e.handle, 2300, 1000) == 0 and trunc(e.handle, 2300, 2170) == 0   # nothing changed
-        assert trunc(e.handle, 2300, 2230) == 1
 
-        def same_as_before():
-            _, lg = e.decode(probe, 1, logits=True)
-            e.rollback(len(probe))
-            return np.isfinite(lg).all() and np.array_equal(lg[0], ref) and same_draft(e.draft_p(hist[2230], 7), draft)
+        def extend(a, b):
+            for i in range(a, b, 128):
+                e.decode(hist[i:min(i + 128, b)], 0)
 
-        assert same_as_before()
+        def look(n):
+            out = []
+            for probe in probes:
+                out.append(e.decode(probe, 1, logits=True)[1][0].copy())
+                e.rollback(len(probe))
+            return out, e.draft_p(hist[n], 7)
+
+        def same(a, b):
+            return all(np.isfinite(x).all() and np.array_equal(x, y) for x, y in zip(a[0], b[0])) and same_draft(a[1], b[1])
+
+        e.reset()
+        extend(0, 1500)
+        at_1500 = look(1500)
+        extend(1500, 2400)
+        at_2400 = look(2400)
+        extend(2400, 2700)
+        assert trunc(e.handle, 2700, 2400) == 1 and same(look(2400), at_2400)
         # Errors change nothing and leave the session usable (the server would otherwise go unavailable).
-        assert trunc(e.handle, 2230, 2231) == -1 and 'bad truncation' in e._error()
+        assert trunc(e.handle, 2400, 2401) == -1 and 'bad truncation' in e._error()
         assert trunc(e.handle, 9999, 100) == -1 and 'does not match' in e._error()
-        assert not e.lib.wmg_needs_reopen(e.handle) and same_as_before()
-        assert trunc(e.handle, 2230, 2171) == 1                   # the exact bound
+        assert not e.lib.wmg_needs_reopen(e.handle) and same(look(2400), at_2400)
+        assert trunc(e.handle, 2400, 1500) == 1 and same(look(1500), at_1500)
+        extend(1500, 2400)                                        # saved again after being restored
+        assert same(look(2400), at_2400)
+        assert trunc(e.handle, 2400, 1500) == 1 and same(look(1500), at_1500)
 
 
 @needs_gpu

@@ -3,7 +3,8 @@
 // The first `n_cpu` layers run on the CPU straight from the mapped file; the rest, the output head and the drafter run
 // on the GPU. Several tokens are verified per pass, so the CPU kernels unpack each weight block once for up to four
 // tokens and each K/V cell once for all of them. KV caches are rings indexed by position: a rejected token is masked by
-// position and overwritten later, which makes rollback free.
+// position and overwritten later, which makes rollback free. Rows that leave a sliding ring are kept in ordinary memory,
+// so that a later request can also cut the cache back further than the ring reaches.
 //
 // Prompt batches take another path: the GPU also evaluates the CPU layers, with their weights copied into a small
 // staging area one part of a layer at a time.
@@ -18,6 +19,7 @@
 #include "muse_attention.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -43,6 +45,7 @@ constexpr int64_t N = 6656, NFF = 19968, HEAD = 128, NHEAD = 32, NKV = 2, VOCAB 
 constexpr int64_t WINDOW = 2048, TMAX = 224;
 constexpr int64_t DLAYER = 5, DKV = 8, NTAP = 5, GROUP = 16, NGROUP = N / GROUP, RANK = 256, TOPK = 16, DMAX = 16;
 constexpr int     STREAM_MIN = 24;      // below this many tokens the CPU is faster than copying its layers to the GPU
+constexpr int64_t HISTORY = 8192;       // positions kept after they leave the sliding rings: 59 KiB each with the drafter
 constexpr int     TAPS[NTAP] = {2, 14, 26, 38, 50};
 constexpr int32_t MASK_TOKEN = 201818;
 constexpr float   EPS = 1e-5f, POST_EPS = 1e-8f, ROPE = 500000.0f, LOGIT_SCALE = 0.1961161345243454f, SOFTCAP = 20.0f;
@@ -350,6 +353,39 @@ struct Side {                          // per-device inputs and KV
     ggml_tensor * k[NLAYER]{}, * v[NLAYER]{};
 };
 
+// Rows of sliding caches, saved before their cells are overwritten. Slot q % cap holds position q if pos says so.
+struct History {
+    std::vector<ggml_tensor *> caches;
+    std::vector<int64_t> pos;
+    std::unique_ptr<uint8_t[]> data;    // left uninitialized: pages are only used once rows are saved
+    int64_t cap = 0;
+    void open(std::vector<ggml_tensor *> t, int64_t n) {
+        size_t bytes = 0;
+        for (auto * x : t) bytes += x->nb[1] * n;
+        caches = std::move(t); cap = n;
+        data.reset(new uint8_t[bytes]);
+        clear();
+    }
+    void clear() { pos.assign(cap, -1); }
+    bool has(int64_t q) const { return cap && pos[q % cap] == q; }
+    void drop_from(int64_t q) { for (auto & p : pos) if (p >= q) p = -1; }
+    // copies positions q .. q+n-1 between their cells (from `cell` on, no wrap) and their slots
+    void copy(int64_t q, int64_t cell, int64_t n, bool save) {
+        while (n > 0) {
+            const int64_t slot = q % cap, k = std::min(n, cap - slot);
+            uint8_t * d = data.get();
+            for (auto * t : caches) {
+                const size_t row = t->nb[1];
+                if (save) ggml_backend_tensor_get(t, d + slot * row, cell * row, k * row);
+                else      ggml_backend_tensor_set(t, d + slot * row, cell * row, k * row);
+                d += cap * row;
+            }
+            if (save) for (int64_t i = 0; i < k; ++i) pos[slot + i] = q + i;
+            q += k; cell += k; n -= k;
+        }
+    }
+};
+
 struct Engine {
     std::unique_ptr<File> f, fd;
     ggml_backend_t gpu = nullptr, cpu = nullptr;
@@ -373,6 +409,7 @@ struct Engine {
     std::map<std::string, ggml_tensor *> sw;                               // their weights, placed in `stage`
 
     std::vector<int64_t> ring_pos, full_pos, dring_pos;                    // position held by each cell, -1 if empty
+    History past, dpast;               // rows that left the sliding rings of the target and the drafter
     std::map<std::tuple<int, int, int, int64_t, int64_t>, std::unique_ptr<Plan>> plans;
     int64_t n_past = 0, last = 0;
     Stats st;
@@ -574,6 +611,40 @@ struct Engine {
         cbuf = ggml_backend_alloc_ctx_tensors(cctx, cpu);
         if (!gbuf || !cbuf) fail("not enough memory for the decode state");
         stage_layout(true);
+        if (n_ctx > ring) {
+            const int64_t cap = std::min(pad(n_ctx - ring), HISTORY);
+            std::vector<ggml_tensor *> t, d;
+            for (int l = 0; l < NLAYER; ++l) if (sliding(l)) for (auto * x : l < n_cpu ? std::array{H.k[l], H.v[l]} : std::array{G.k[l], G.v[l]}) t.push_back(x);
+            past.open(std::move(t), cap);
+            if (has_draft) {
+                for (int l = 0; l < DLAYER; ++l) for (auto * x : {d_k[l], d_v[l]}) d.push_back(x);
+                dpast.open(std::move(d), cap);
+            }
+        }
+    }
+    // Before cells of positions n_past .. n_past+n-1 are written: save the earlier positions they still hold.
+    void keep_rows(History & h, const std::vector<int64_t> & held, int64_t n) {
+        if (!h.cap) return;
+        for (int64_t i = 0; i < n;) {
+            const int64_t cell = (n_past + i) % ring, q = held[cell];
+            if (q < 0 || q >= n_past) { ++i; continue; }
+            int64_t k = 1;
+            while (i + k < n && cell + k < ring && held[cell + k] == q + k) ++k;
+            h.copy(q, cell, k, true);
+            i += k;
+        }
+    }
+    // Puts saved rows of positions a .. b-1 back into the cells that hold something else.
+    void restore_rows(History & h, std::vector<int64_t> & held, int64_t a, int64_t b) {
+        for (int64_t p = a; p < b;) {
+            const int64_t cell = p % ring;
+            if (held[cell] == p) { ++p; continue; }
+            int64_t k = 1;
+            while (p + k < b && cell + k < ring && held[cell + k] != p + k) ++k;
+            h.copy(p, cell, k, false);
+            for (int64_t i = 0; i < k; ++i) held[cell + i] = p + i;
+            p += k;
+        }
     }
     void reset() {
         GraphOperation operation{needs_reopen};
@@ -581,6 +652,7 @@ struct Engine {
         ggml_backend_buffer_clear(gbuf, 0);
         ggml_backend_buffer_clear(cbuf, 0);
         ring_pos.assign(ring, -1); dring_pos.assign(ring, -1); full_pos.assign(pad(n_ctx), -1);
+        past.clear(); dpast.clear();
         n_past = last = 0;
         st = Stats{};
     }
@@ -868,6 +940,8 @@ struct Engine {
         const int64_t nring = std::min(pad(p0 + n), ring), nfull = std::min(pad(p0 + n), pad(n_ctx));
         GraphOperation operation{needs_reopen};
         auto & p = decode_plan(n, rows, lg != nullptr, nring, nfull);
+        keep_rows(past, ring_pos, n);
+        if (has_draft) keep_rows(dpast, dring_pos, n);
         std::vector<int32_t> pos(n), rc(n), fc(n);
         for (int i = 0; i < n; ++i) {
             pos[i] = p0 + i; rc[i] = (p0 + i) % ring; fc[i] = p0 + i;
@@ -907,15 +981,23 @@ struct Engine {
         n_past -= n; last -= n;
     }
     // keeps the first `keep` positions, for reuse by a later request. `expected` is the caller's record of n_past.
-    // False (nothing changed) if a cell that position `keep` can attend to was overwritten since: the caller resets.
+    // Cells that position `keep` can attend to and that were overwritten since are restored from the saved rows.
+    // False (nothing changed) if one of those rows is gone: the caller resets.
     // Cells of later positions stay; the causal mask hides them and decoding rewrites each before it is read.
     bool truncate(int64_t expected, int64_t keep) {
         if (expected != n_past) fail("cached length does not match the session");
         if (keep < 0 || keep > n_past) fail("bad truncation");
-        for (int64_t p = std::max<int64_t>(0, keep - WINDOW + 1); p < keep; ++p)
-            if (ring_pos[p % ring] != p || (has_draft && dring_pos[p % ring] != p)) return false;
+        const int64_t first = std::max<int64_t>(0, keep - WINDOW + 1);
+        for (int64_t p = first; p < keep; ++p) {
+            if (ring_pos[p % ring] != p && !past.has(p)) return false;
+            if (has_draft && dring_pos[p % ring] != p && !dpast.has(p)) return false;
+        }
         for (int64_t p = 0; p < keep; ++p)
             if (full_pos[p] != p) return false;
+        GraphOperation operation{needs_reopen};
+        restore_rows(past, ring_pos, first, keep);
+        if (has_draft) restore_rows(dpast, dring_pos, first, keep);
+        past.drop_from(keep); dpast.drop_from(keep);
         n_past = keep; last = 0;
         return true;
     }
@@ -932,6 +1014,7 @@ struct Engine {
         embed(tok.data(), n, e.data());
         GraphOperation operation{needs_reopen};
         auto & p = draft_plan(n, nring);
+        keep_rows(dpast, dring_pos, n);
         for (int64_t i = 0; i < n; ++i) { pos[i] = p0 + i; cell[i] = (p0 + i) % ring; dring_pos[cell[i]] = p0 + i; }
         std::vector<ggml_fp16_t> m;
         fill_mask(m, dring_pos, nring, p0, n, WINDOW, false);
