@@ -486,6 +486,20 @@ Compression is lossless and saves about 16%. A conversation continued on a later
 day keeps the date it started with, since the date is part of the prompt, as
 long as its first prompt is still saved.
 
+### WayraLLM: Muse Glimmer on a Colab T4 (experimental)
+
+Open the [Colab serving playbook](examples/WayraLLM_Colab_1Click_Playbook.ipynb)
+with a T4 GPU runtime, or run `python scripts/colab_1click.py` from this
+checkout on that runtime. The launcher builds the native engine and serves
+Muse Glimmer 1.5 30B Q4_K through `airllm.server`, with a Bearer-protected
+Cloudflare Quick Tunnel. Set `WAYRA_API_KEY` privately to supply your own key,
+or use the one generated for this session. Do not share the notebook output
+containing the key. Use `--local-only` to skip the public tunnel.
+
+The default is a 16,640-token context allocation with the drafter off; this
+is not a 128k serving or performance claim. No remote shell or debug bridge
+is started. Interrupt the launcher to stop inference and the tunnel.
+
 ## Example Python Notebook
 
 Example colabs here:
