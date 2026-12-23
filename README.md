@@ -420,11 +420,12 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   Socket inactivity is limited to 30 seconds; this is not a generation timeout.
   Shutdown waits for active native calls. Use a process supervisor if you need
   a hard deadline.
-- The server reads prompts in batches of 224 tokens. On the RX 6400 that reads
-  a 2,240-token prompt in 57 s instead of 69 s with batches of 128, and uses
-  about 50 MiB more VRAM. It can change rounding, so near-tie tokens can differ.
-  If memory is tight, use `--muse-prefill-batch 128` or increase
-  `--muse-cpu-layers` (up to 52); `--n-ctx 131072` needs 49 on a 4 GB card. In
+- The server reads prompts in batches of 224 tokens and copies the next weights
+  to the GPU while it computes the current ones. On the RX 6400 that reads a
+  2,240-token prompt in 40 s. Batches of 224 use about 50 MiB more VRAM than
+  128 and can change rounding, so near-tie tokens can differ. If memory is
+  tight, use `--muse-prefill-batch 128` or increase `--muse-cpu-layers` (up to
+  52); on a 4 GB card, use 50 with `--n-ctx 131072`. In
   Python the default is still 128; use
   `WayraMuse(..., cpu_layers=48, prefill_batch=224)`. When calling `decode`
   directly, chunk by `engine.prefill_batch` (legacy `MAX_BATCH` remains 128).

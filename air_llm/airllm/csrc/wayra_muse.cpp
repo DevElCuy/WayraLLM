@@ -589,6 +589,8 @@ struct Pack {
 struct Engine {
     std::unique_ptr<File> f, fd;
     ggml_backend_t gpu = nullptr, cpu = nullptr;
+    ggml_backend_t dma = nullptr;                                          // a second queue on the same GPU, for copying weights
+    ggml_backend_event_t ready[2] = {}, unused[2] = {}, layer_done[2] = {};     // per half of the staging area; per layer
     ggml_threadpool * tp = nullptr;
     ggml_context * wctx = nullptr, * cwctx = nullptr, * gctx = nullptr, * cctx = nullptr, * stctx = nullptr;
     ggml_backend_buffer_t wbuf = nullptr, cwbuf = nullptr, gbuf = nullptr, cbuf = nullptr;
@@ -649,6 +651,11 @@ struct Engine {
         check_model();
         if (has_draft) { fd = std::make_unique<File>(drafter); check_drafter(); }
         gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
+        if (gpu) if (auto * dev = ggml_backend_get_device(gpu)) {
+            bool events = true;
+            for (auto * e : {ready, unused, layer_done}) for (int i = 0; i < 2; ++i) events &= (e[i] = ggml_backend_event_new(dev)) != nullptr;
+            if (events) dma = ggml_backend_dev_init(dev, nullptr);         // else everything uses one queue, in order
+        }
         if (!gpu) fail("no GPU backend");
         cpu = ggml_backend_cpu_init();
         auto tpp = ggml_threadpool_params_default(threads);
@@ -665,13 +672,15 @@ struct Engine {
         reset();
     }
     ~Engine() {
-        if (gpu) ggml_backend_synchronize(gpu);
+        for (auto b : {dma, gpu}) if (b) ggml_backend_synchronize(b);
         plans.clear();
         for (auto a : {galloc, calloc_}) if (a) ggml_gallocr_free(a);
         for (auto b : {wbuf, cwbuf, gbuf, cbuf}) if (b) ggml_backend_buffer_free(b);
         for (auto c : {wctx, cwctx, gctx, cctx, stctx}) if (c) ggml_free(c);
         if (cpu) ggml_backend_free(cpu);
         if (tp) ggml_threadpool_free(tp);
+        for (auto * e : {ready, unused, layer_done}) for (int i = 0; i < 2; ++i) if (e[i]) ggml_backend_event_free(e[i]);
+        if (dma) ggml_backend_free(dma);
         if (gpu) ggml_backend_free(gpu);
     }
 
@@ -755,7 +764,8 @@ struct Engine {
         for (int l = l0; l < l1; ++l) for (auto ** t : {&s.k[l], &s.v[l]})
             *t = ggml_new_tensor_2d(c, GGML_TYPE_F16, HEAD * NKV, sliding(l) ? ring : pad(n_ctx));
     }
-    // weights of one streamed layer: the attention half shares the area with each FFN matrix in turn
+    // Weights of one streamed layer in four parts. Parts 0 and 2 use one half of the staging area, 1 and 3 the other, so that
+    // the next part can be copied while the GPU computes the current one.
     static const std::vector<std::vector<const char *>> & parts() {
         static const std::vector<std::vector<const char *>> p = {
             {"attn_norm", "attn_q", "attn_k", "attn_v", "attn_gate", "attn_output", "attn_q_norm", "attn_k_norm", "post_attention_norm"},
@@ -764,22 +774,25 @@ struct Engine {
     }
     size_t stage_layout(bool place) {
         const size_t align = ggml_backend_buft_get_alignment(ggml_backend_get_default_buffer_type(gpu));
-        const size_t keep = GGML_PAD(N * sizeof(float), align);      // ffn_norm stays valid while ffn_up replaces ffn_gate
-        size_t most = 0;
-        if (place) stctx = ggml_init({ggml_tensor_overhead() * 32, nullptr, true});
-        for (size_t i = 0; i < parts().size(); ++i) {
-            size_t off = i == 2 ? keep : 0;
-            for (const char * n : parts()[i]) {
-                auto * src = f->info(name(0, n));
-                if (place) {
-                    auto * t = sw[n] = ggml_dup_tensor(stctx, src);
-                    if (ggml_backend_tensor_alloc(gbuf, t, static_cast<uint8_t *>(stage->data) + off) != GGML_STATUS_SUCCESS) fail("cannot place the staging area");
+        const size_t keep = GGML_PAD(N * sizeof(float), align);      // ffn_norm, also used by part 2, stays while part 3 arrives
+        size_t half[2] = {};
+        for (int pass = 0; pass < 1 + place; ++pass) {
+            if (pass) stctx = ggml_init({ggml_tensor_overhead() * 32, nullptr, true});
+            for (size_t i = 0; i < parts().size(); ++i) {
+                size_t off = i == 3 ? keep : 0;
+                for (const char * n : parts()[i]) {
+                    auto * src = f->info(name(0, n));
+                    if (pass) {
+                        auto * t = sw[n] = ggml_dup_tensor(stctx, src);
+                        if (ggml_backend_tensor_alloc(gbuf, t, static_cast<uint8_t *>(stage->data) + (i % 2 ? half[0] : 0) + off) != GGML_STATUS_SUCCESS)
+                            fail("cannot place the staging area");
+                    }
+                    off += GGML_PAD(ggml_backend_buft_get_alloc_size(ggml_backend_get_default_buffer_type(gpu), src), align);
                 }
-                off += GGML_PAD(ggml_backend_buft_get_alloc_size(ggml_backend_get_default_buffer_type(gpu), src), align);
+                half[i % 2] = std::max(half[i % 2], off);
             }
-            most = std::max(most, off);
         }
-        return most;
+        return half[0] + half[1];
     }
     void make_state() {
         const auto F = GGML_TYPE_F32;
@@ -848,7 +861,7 @@ struct Engine {
     }
     void reset() {
         GraphOperation operation{needs_reopen};
-        ggml_backend_synchronize(gpu);
+        for (auto b : {dma, gpu}) if (b) ggml_backend_synchronize(b);
         ggml_backend_buffer_clear(gbuf, 0);
         ggml_backend_buffer_clear(cbuf, 0);
         ring_pos.assign(ring, -1); dring_pos.assign(ring, -1); full_pos.assign(pad(n_ctx), -1);
@@ -1110,22 +1123,50 @@ struct Engine {
         }
         set(g_in, x.data(), sizeof(float) * x.size());
         const size_t row = s_k->nb[1];
+        auto * q = dma ? dma : gpu;
+        bool used[2] = {};
+        // copies a part as soon as the GPU no longer needs what is in its half of the staging area
+        auto load = [&](int l, int part) {
+            const int half = part % 2;
+            if (dma && used[half]) ggml_backend_event_wait(q, unused[half]);
+            for (const char * nm : parts()[part]) ggml_backend_tensor_set_async(q, sw.at(nm), cw.at(name(l, nm))->data, 0, ggml_nbytes(sw.at(nm)));
+            if (part == 0 && p0) {                 // the previous layer's rows were read back before its half was released
+                const size_t size = row * std::min(sliding(l) ? nring : nfull, p0);
+                ggml_backend_tensor_set_async(q, s_k, H.k[l]->data, 0, size);
+                ggml_backend_tensor_set_async(q, s_v, H.v[l]->data, 0, size);
+            }
+            if (dma) ggml_backend_event_record(ready[half], q);
+        };
+        auto run = [&](Seg & s, int part) {
+            const int half = part % 2;
+            if (dma) ggml_backend_event_wait(gpu, ready[half]);
+            go(s);
+        };
+        auto release = [&](int part) { if (dma) ggml_backend_event_record(unused[part % 2], gpu); used[part % 2] = true; };
         for (int l = 0; l < n_cpu; ++l) {
             if (has_draft && tap(l) >= 0) go(p.tap[tap(l)]);
             const bool sl = sliding(l);
+            load(l, 0);
+            run(p.attn[sl], 0);
+            if (dma) load(l, 1);                   // before the read-back, which may block until the attention is done
             ggml_tensor * host[2] = {H.k[l], H.v[l]}, * dev[2] = {s_k, s_v};
-            if (p0) for (int i = 0; i < 2; ++i) ggml_backend_tensor_set_async(gpu, dev[i], host[i]->data, 0, row * std::min(sl ? nring : nfull, p0));
-            for (int part = 0; part < 4; ++part) {
-                for (const char * nm : parts()[part]) ggml_backend_tensor_set_async(gpu, sw.at(nm), cw.at(name(l, nm))->data, 0, ggml_nbytes(sw.at(nm)));
-                go(part ? p.ffn[part - 1] : p.attn[sl]);
-            }
             for (int64_t a = 0; a < n;) {          // new K/V rows go back to the host cache, split where the ring wraps
                 const int64_t cell = sl ? ring_cells[a] : p0 + a, len = sl ? std::min(n - a, ring - cell) : n - a;
                 for (int i = 0; i < 2; ++i) ggml_backend_tensor_get_async(gpu, dev[i], static_cast<uint8_t *>(host[i]->data) + cell * row, cell * row, len * row);
                 a += len;
             }
-            ggml_backend_synchronize(gpu);
+            release(0);
+            for (int part = 1; part < 4; ++part) {
+                if (part > 1 || !dma) load(l, part);
+                run(p.ffn[part - 1], part);
+                release(part);
+            }
+            if (!dma) { ggml_backend_synchronize(gpu); continue; }
+            ggml_backend_event_record(layer_done[l % 2], gpu);
+            if (l) ggml_backend_event_synchronize(layer_done[(l - 1) % 2]);     // at most two layers in flight
         }
+        if (dma) ggml_backend_synchronize(dma);
+        ggml_backend_synchronize(gpu);
     }
 
     // appends n tokens; greedy ids (and logits) of the last `rows` positions
