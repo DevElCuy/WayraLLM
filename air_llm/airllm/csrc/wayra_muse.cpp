@@ -384,6 +384,206 @@ struct History {
             q += k; cell += k; n -= k;
         }
     }
+    // the row of slot q % cap in cache i
+    uint8_t * at(size_t i, int64_t q) {
+        uint8_t * d = data.get();
+        for (size_t j = 0; j < i; ++j) d += cap * caches[j]->nb[1];
+        return d + (q % cap) * caches[i]->nb[1];
+    }
+};
+
+// Lossless compression of half floats, one tensor at a time. The low byte of a value is noise and stored as it is. The high
+// byte (sign, exponent, two bits) is entropy coded: channels are sorted into 16 groups by sign and size, each with its own table.
+// rANS with 8 interleaved 32-bit states, 16-bit words and 11-bit frequencies.
+struct Pack {
+    static constexpr int GROUPS = 16, BITS = 11, WAYS = 8;
+    static constexpr uint32_t ONE = 1u << BITS, LOW = 1u << 16;
+    struct Sym { uint16_t f, c; };
+
+    static void put(std::vector<uint8_t> & o, const void * p, size_t n) { o.insert(o.end(), (const uint8_t *) p, (const uint8_t *) p + n); }
+
+    static void normalize(const uint32_t * count, Sym * t) {
+        uint64_t sum = 0;
+        for (int i = 0; i < 256; ++i) sum += count[i];
+        int64_t left = ONE;
+        int best = 0;
+        for (int i = 0; i < 256; ++i) {
+            t[i].f = count[i] ? std::max<uint64_t>(1, count[i] * (uint64_t) ONE / sum) : 0;
+            left -= t[i].f;
+            if (count[i] > count[best]) best = i;
+        }
+        while (left < 0) {                      // too many symbols rounded up to 1: take from the largest
+            int m = 0;
+            for (int i = 1; i < 256; ++i) if (t[i].f > t[m].f) m = i;
+            const int64_t k = std::min<int64_t>(-left, std::max(1, t[m].f / 4));
+            t[m].f -= k; left += k;
+        }
+        t[best].f += left;
+        uint16_t c = 0;
+        for (int i = 0; i < 256; ++i) { t[i].c = c; c += t[i].f; }
+    }
+
+    static void tensor(const uint8_t * s, int64_t n, int w, std::vector<uint8_t> & o) {
+        const int64_t N = n * w;
+        const size_t start = o.size();
+        std::vector<uint32_t> size(w), neg(w);
+        for (int64_t i = 0; i < n; ++i) {
+            uint16_t r[1024];
+            std::memcpy(r, s + 2 * i * w, 2 * w);
+            for (int c = 0; c < w; ++c) { size[c] += r[c] >> 8 & 127; neg[c] += r[c] >> 15; }
+        }
+        std::vector<int> order(w);
+        std::vector<uint8_t> group(w);
+        for (int c = 0; c < w; ++c) order[c] = c;
+        auto sign = [&](int c) { return neg[c] * 10ll > n * 7ll ? 2 : neg[c] * 10ll < n * 3ll ? 0 : 1; };
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return std::make_pair(sign(a), size[a]) < std::make_pair(sign(b), size[b]); });
+        for (int i = 0; i < w; ++i) group[order[i]] = i * GROUPS / w;
+        std::vector<uint32_t> count(GROUPS * 256), more(GROUPS * 256);
+        for (int64_t i = 0; i < n; ++i) for (int c = 0; c < w; c += 2) {      // two tables: equal neighbours do not wait for each other
+            ++count[group[c] * 256 + s[2 * (i * w + c) + 1]];
+            ++more[group[c + 1] * 256 + s[2 * (i * w + c) + 3]];
+        }
+        for (size_t i = 0; i < count.size(); ++i) count[i] += more[i];
+        std::vector<Sym> sym(GROUPS * 256);
+        o.push_back(1);
+        for (int c = 0; c < w; c += 2) o.push_back(group[c] | group[c + 1] << 4);
+        for (int g = 0; g < GROUPS; ++g) {
+            Sym * t = &sym[g * 256];
+            normalize(&count[g * 256], t);
+            uint8_t used[32] = {};
+            for (int i = 0; i < 256; ++i) if (t[i].f) used[i / 8] |= 1 << i % 8;
+            put(o, used, 32);
+            for (int i = 0; i < 256; ++i) if (t[i].f) {
+                if (t[i].f >= 128) o.push_back(128 | t[i].f >> 7);
+                o.push_back(t[i].f & 127);
+            }
+        }
+        struct Enc { uint64_t inv; uint32_t max, one; uint16_t f, c; };
+        std::vector<Enc> enc(GROUPS * 256);
+        for (int i = 0; i < GROUPS * 256; ++i) if (const uint32_t f = sym[i].f)
+            enc[i] = {f > 1 ? ~0ull / f + 1 : 0, (uint32_t) (((uint64_t) f << (32 - BITS)) - 1), f > 1 ? 0 : ~0u, sym[i].f, sym[i].c};
+        static thread_local std::vector<uint16_t> words;
+        words.resize(N + 1);
+        uint16_t * p = words.data() + words.size();
+        uint32_t x[WAYS];
+        const Enc * table[1024];
+        for (int c = 0; c < w; ++c) table[c] = &enc[group[c] * 256];
+        for (auto & v : x) v = LOW;
+        for (int64_t i = n - 1; i >= 0; --i) for (int c = w - WAYS; c >= 0; c -= WAYS) {      // w is a multiple of WAYS
+            uint64_t a, b;                                                                      // this row's next 8 high bytes
+            std::memcpy(&a, s + 2 * (i * w + c), 8); std::memcpy(&b, s + 2 * (i * w + c) + 8, 8);
+            #pragma GCC unroll 8
+            for (int k = WAYS - 1; k >= 0; --k) {
+                const Enc & t = table[c + k][(k < 4 ? a : b) >> (16 * (k & 3) + 8) & 255];
+                const uint32_t v = x[k], out = v > t.max, y = v >> (16 * out);
+                p[-1] = v;
+                p -= out;
+                const uint32_t q = (uint32_t) ((unsigned __int128) t.inv * y >> 64) + (y & t.one);      // y / f
+                x[k] = y + t.c + q * (ONE - t.f);
+            }
+        }
+        const uint32_t nw = words.data() + words.size() - p;
+        if (o.size() - start + 4 + sizeof x + 2 * (size_t) nw + N >= 1 + 2 * (size_t) N) {
+            o.resize(start);
+            o.push_back(0);
+            put(o, s, 2 * N);
+            return;
+        }
+        put(o, &nw, 4); put(o, x, sizeof x); put(o, p, 2 * (size_t) nw);
+        const size_t at = o.size();
+        o.resize(at + N);
+        for (int64_t i = 0; i < N; ++i) o[at + i] = s[2 * i];
+    }
+
+    static int64_t pack(const uint8_t * s, int64_t n, int small, int big, uint8_t * d, int64_t cap) {
+        static thread_local std::vector<uint8_t> o;
+        int64_t at = 0;
+        for (int i = 0; i < small + big; ++i) {
+            const int w = i < small ? 256 : 1024;
+            o.clear();
+            tensor(s, n, w, o);
+            s += 2 * n * w;
+            if (at + (int64_t) o.size() > cap) return -1;
+            std::memcpy(d + at, o.data(), o.size());
+            at += o.size();
+        }
+        return at;
+    }
+
+    static bool unpack(const uint8_t * s, int64_t size, int64_t n, int small, int big, uint8_t * d) {
+        const uint8_t * end = s + size;
+        std::vector<int32_t> slot(GROUPS * ONE);         // frequency: 12 bits, offset: 11, byte: 8
+        static const auto order = [] {                   // where the next words go, by the set of states that need one
+            std::array<std::array<int32_t, 8>, 256> t{};
+            for (int m = 0; m < 256; ++m) for (int i = 0, k = 0; i < 8; ++i) if (m >> i & 1) t[m][i] = k++;
+            return t;
+        }();
+        for (int i = 0; i < small + big; ++i) {
+            const int w = i < small ? 256 : 1024;
+            const int64_t N = n * w;
+            if (end - s < 1) return false;
+            if (*s++ == 0) {
+                if (end - s < 2 * N) return false;
+                std::memcpy(d, s, 2 * N); s += 2 * N; d += 2 * N;
+                continue;
+            }
+            if (s[-1] != 1 || end - s < w / 2) return false;
+            uint32_t base[1024];
+            for (int c = 0; c < w; ++c) base[c] = (s[c / 2] >> (c % 2 * 4) & 15) * ONE;
+            s += w / 2;
+            for (int g = 0; g < GROUPS; ++g) {
+                if (end - s < 32) return false;
+                const uint8_t * used = s;
+                s += 32;
+                uint32_t c = 0;
+                for (int v = 0; v < 256; ++v) if (used[v / 8] >> v % 8 & 1) {
+                    if (end - s < 2) return false;
+                    uint32_t f = *s++;
+                    if (f >= 128) f = (f & 127) << 7 | *s++;
+                    if (!f || c + f > ONE) return false;
+                    for (uint32_t k = 0; k < f; ++k) slot[g * ONE + c + k] = f | k << 12 | (uint32_t) v << 23;
+                    c += f;
+                }
+                if (c != ONE) return false;
+            }
+            uint32_t nw, x[WAYS];
+            if (end - s < (int64_t) (4 + sizeof x)) return false;
+            std::memcpy(&nw, s, 4); std::memcpy(x, s + 4, sizeof x); s += 4 + sizeof x;
+            if (end - s < 2 * (int64_t) nw + N) return false;
+            const uint8_t * p = s, * stop = s + 2 * (size_t) nw, * lo = stop;
+            for (int64_t q = 0; q < N; q += w) for (int c = 0; c < w; c += WAYS) {
+                if (stop - p < 2 * WAYS) {                                              // near the end: check every word
+                    for (int k = 0; k < WAYS; ++k) {
+                        const uint32_t e = slot[base[c + k] + (x[k] & (ONE - 1))];
+                        x[k] = (e & 4095) * (x[k] >> BITS) + (e >> 12 & (ONE - 1));
+                        if (x[k] < LOW) { if (p == stop) return false; uint16_t v; std::memcpy(&v, p, 2); p += 2; x[k] = x[k] << 16 | v; }
+                        d[2 * (q + c + k)] = lo[q + c + k]; d[2 * (q + c + k) + 1] = e >> 23;
+                    }
+                    continue;
+                }
+                const __m256i old = _mm256_loadu_si256((const __m256i *) x);
+                const __m256i at = _mm256_add_epi32(_mm256_loadu_si256((const __m256i *) (base + c)), _mm256_and_si256(old, _mm256_set1_epi32(ONE - 1)));
+                const __m256i e = _mm256_i32gather_epi32(slot.data(), at, 4);
+                __m256i v = _mm256_add_epi32(_mm256_mullo_epi32(_mm256_and_si256(e, _mm256_set1_epi32(4095)), _mm256_srli_epi32(old, BITS)),
+                                             _mm256_and_si256(_mm256_srli_epi32(e, 12), _mm256_set1_epi32(ONE - 1)));
+                const __m256i need = _mm256_cmpeq_epi32(_mm256_srli_epi32(v, 16), _mm256_setzero_si256());
+                const int m = _mm256_movemask_ps(_mm256_castsi256_ps(need));
+                const __m256i next = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *) p)),
+                                                                 _mm256_loadu_si256((const __m256i *) order[m].data()));
+                v = _mm256_blendv_epi8(v, _mm256_or_si256(_mm256_slli_epi32(v, 16), next), need);
+                p += 2 * __builtin_popcount(m);
+                _mm256_storeu_si256((__m256i *) x, v);
+                const __m256i b = _mm256_srli_epi32(e, 23);
+                const __m128i h = _mm_packus_epi32(_mm256_castsi256_si128(b), _mm256_extracti128_si256(b, 1));
+                const __m128i l = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *) (lo + q + c)));
+                _mm_storeu_si128((__m128i *) (d + 2 * (q + c)), _mm_or_si128(l, _mm_slli_epi16(h, 8)));
+            }
+            for (auto v : x) if (v != LOW) return false;
+            if (p != stop) return false;
+            s = lo + N; d += 2 * N;
+        }
+        return s == end;
+    }
 };
 
 struct Engine {
@@ -653,6 +853,7 @@ struct Engine {
         ggml_backend_buffer_clear(cbuf, 0);
         ring_pos.assign(ring, -1); dring_pos.assign(ring, -1); full_pos.assign(pad(n_ctx), -1);
         past.clear(); dpast.clear();
+        rebuilding = 0;
         n_past = last = 0;
         st = Stats{};
     }
@@ -1001,6 +1202,75 @@ struct Engine {
         n_past = keep; last = 0;
         return true;
     }
+    // Rows of positions a .. b-1, copied out of the session or into it, so that the caller can keep other conversations.
+    // recent = false: global layers; true: sliding layers, then the drafter. One tensor after the other, by layer, K before V.
+    template <class F> void each_cache(bool recent, F && f) {       // f(tensor, position of each cell, its saved rows, index there)
+        size_t i = 0;
+        for (int l = 0; l < NLAYER; ++l) if (sliding(l) == recent) {
+            auto & s = l < n_cpu ? H : G;
+            for (auto * x : {s.k[l], s.v[l]}) f(x, recent ? ring_pos : full_pos, past, i++);
+        }
+        i = 0;
+        if (recent && has_draft) for (int l = 0; l < DLAYER; ++l) for (auto * x : {d_k[l], d_v[l]}) f(x, dring_pos, dpast, i++);
+    }
+    void check_rows(int64_t a, int64_t b, int64_t end, size_t size, bool recent) {
+        size_t row = 0;
+        each_cache(recent, [&](ggml_tensor * t, auto &, History &, size_t) { row += t->nb[1]; });
+        if (a < 0 || a >= b || b > end || size != row * (b - a)) fail("bad range of saved rows");
+    }
+    void get_rows(int64_t a, int64_t b, bool recent, uint8_t * d, size_t size) {
+        check_rows(a, b, n_past, size, recent);
+        each_cache(recent, [&](ggml_tensor * t, const std::vector<int64_t> & held, History & h, size_t i) {
+            const size_t row = t->nb[1];
+            const int64_t cells = held.size();
+            for (int64_t p = a; p < b;) {
+                const int64_t cell = p % cells;
+                int64_t k = 1;
+                if (held[cell] == p) {
+                    while (p + k < b && cell + k < cells && held[cell + k] == p + k) ++k;
+                    ggml_backend_tensor_get(t, d, cell * row, k * row);
+                } else if (recent && h.has(p)) std::memcpy(d, h.at(i, p), row);
+                else fail("the session no longer holds these rows");
+                d += k * row; p += k;
+            }
+        });
+    }
+    // Rebuilding a session: begin(n), rows in any order, then end(). Until end() succeeds the session counts as empty.
+    int64_t rebuilding = 0;
+    void rebuild_begin(int64_t n) {
+        if (n < 1 || n > n_ctx) fail("saved rows do not fit the context");
+        reset();
+        rebuilding = n;
+    }
+    void put_rows(int64_t a, int64_t b, bool recent, const uint8_t * d, size_t size) {
+        check_rows(a, b, rebuilding, size, recent);
+        const int64_t live = recent ? std::max<int64_t>(0, rebuilding - ring) : 0;      // earlier rows go to the saved ones
+        each_cache(recent, [&](ggml_tensor * t, std::vector<int64_t> & held, History & h, size_t i) {
+            const size_t row = t->nb[1];
+            const int64_t cells = held.size();
+            for (int64_t p = a; p < b;) {
+                const int64_t cell = p % cells;
+                int64_t k = 1;
+                if (p >= live) {
+                    k = std::min(b - p, cells - cell);
+                    ggml_backend_tensor_set(t, d, cell * row, k * row);
+                    for (int64_t j = 0; j < k; ++j) held[cell + j] = p + j;
+                } else if (h.cap && p >= live - h.cap) {
+                    std::memcpy(h.at(i, p), d, row);
+                    h.pos[p % h.cap] = p;
+                }
+                d += k * row; p += k;
+            }
+        });
+    }
+    void rebuild_end() {
+        const int64_t n = rebuilding;
+        if (n < 1) fail("no session is being rebuilt");
+        for (int64_t p = 0; p < n; ++p) if (full_pos[p] != p) fail("saved rows are incomplete");
+        for (int64_t p = std::max<int64_t>(0, n - WINDOW + 1); p < n; ++p)
+            if (ring_pos[p % ring] != p || (has_draft && dring_pos[p % ring] != p)) fail("saved rows are incomplete");
+        rebuilding = 0; n_past = n; last = 0;
+    }
     // proposes up to k tokens that follow `anchor`, the token at position n_past that has not been decoded yet
     int draft(int32_t anchor, int k, float p_min, int32_t * out) {
         if (!has_draft) fail("no drafter was loaded");
@@ -1119,6 +1389,25 @@ int wmg_rollback(void * h, int n) { GUARD(1, session(h).rollback(n); return 0;) 
 // 1: the session now holds its first `keep` positions; 0: not possible, nothing changed (reset instead); -1: error
 int wmg_truncate(void * h, int64_t expected, int64_t keep) {
     GUARD(-1, return session(h).truncate(expected, keep) ? 1 : 0;)
+}
+// Copies of cache rows, for keeping other conversations (see Engine::get_rows). A failed rebuild needs wmg_reset.
+int wmg_get_rows(void * h, int64_t a, int64_t b, int recent, uint8_t * d, int64_t size) {
+    GUARD(1, session(h).get_rows(a, b, recent != 0, d, size); return 0;)
+}
+int wmg_put_rows(void * h, int64_t a, int64_t b, int recent, const uint8_t * d, int64_t size) {
+    GUARD(1, session(h).put_rows(a, b, recent != 0, d, size); return 0;)
+}
+// Lossless packing of rows (see Pack). n: positions; then the number of tensors with 512 and with 2,048 bytes per position.
+// Returns the packed size, or -1 if it would exceed `cap`; raw size + 1 byte per tensor is always enough.
+int64_t wmg_pack(const uint8_t * s, int64_t n, int small, int big, uint8_t * d, int64_t cap) {
+    GUARD(-1, return wmg::Pack::pack(s, n, small, big, d, cap);)
+}
+// 0: `d` holds exactly the packed rows; 1: `s` is not valid
+int wmg_unpack(const uint8_t * s, int64_t size, int64_t n, int small, int big, uint8_t * d) {
+    GUARD(1, return wmg::Pack::unpack(s, size, n, small, big, d) ? 0 : 1;)
+}
+int wmg_rebuild(void * h, int64_t n) {          // n > 0: begin, 0: end
+    GUARD(1, auto & e = session(h); if (n) e.rebuild_begin(n); else e.rebuild_end(); return 0;)
 }
 // greedy draft of k tokens plus the drafter's top probability at each step (no early stop)
 int wmg_draft_p(void * h, int32_t anchor, int k, int32_t * out, float * probs) {

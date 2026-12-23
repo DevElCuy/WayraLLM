@@ -2,12 +2,14 @@
 import argparse
 import codecs
 from dataclasses import dataclass
+from datetime import date
 import hmac
 import ipaddress
 import json
 import logging
 import os
 from pathlib import Path
+import signal
 from socketserver import ThreadingMixIn
 import threading
 import time
@@ -305,9 +307,14 @@ class MuseChatBackend:
 
     @classmethod
     def from_gguf(cls, model, *, drafter=None, n_ctx=2048, threads=6, cpu_layers=48,
-                  prefill_batch=128, **options):
+                  prefill_batch=128, saved_chats=None, saved_chats_disk_gb=10, saved_chats_ram_gb=0.25,
+                  saved_chats_days=30, saved_chats_block=256, **options):
         from .muse_chat import MuseTokenizer
-        from .muse_native import WayraMuse
+        from .muse_native import RowCodec, WayraMuse
+        from .muse_saved import SavedChats, model_key
+
+        if saved_chats is not None and options.get('reuse_cache') is False:
+            raise ValueError('Saved chats need the cache reuse')
 
         # With n_draft 0 the backend never drafts. Do not allocate a drafter
         # or inject its KV on a server that can never consume proposals.
@@ -320,6 +327,11 @@ class MuseChatBackend:
             engine = WayraMuse(model, drafter, n_ctx=n_ctx, threads=threads,
                                cpu_layers=cpu_layers, prefill_batch=prefill_batch)
             backend = cls(engine, tok, **options)
+            if saved_chats is not None:
+                engine.saved_chats = SavedChats(
+                    saved_chats, model_key(model, drafter), RowCodec(engine.lib, drafter is not None), draft=drafter is not None,
+                    disk_bytes=saved_chats_disk_gb * (1 << 30), ram_bytes=saved_chats_ram_gb * (1 << 30),
+                    days=saved_chats_days, block=saved_chats_block)
             backend._owns_resources = True
             return backend
         except Exception:
@@ -327,6 +339,29 @@ class MuseChatBackend:
                 engine.close()
             tok.close()
             raise
+
+    def _encode(self, messages):
+        """The prompt starts with the date. A chat continued on a later day keeps its date, or nothing could be reused.
+
+        It counts as continued if it has an answer already and all of its first prompt matches a saved one: a new chat
+        that only begins alike, for example with the same system prompt, gets today's date.
+        """
+        saved = getattr(self.engine, 'saved_chats', None)
+        if saved is None:
+            return self.tokenizer.encode_chat(messages, self.effort, self.direct)
+        from .muse_saved import shared
+        self.engine.chat_note = today = date.today().isoformat()
+        answered = next((i for i, x in enumerate(messages) if x['role'] == 'assistant'), 0)
+        if answered:
+            cached = self.engine._cached or []
+            for day in dict.fromkeys([today, self.engine._note] + saved.notes()[:16]):
+                if not day:
+                    continue
+                first = self.tokenizer.encode_chat(messages[:answered], self.effort, self.direct, today=day)
+                if max(shared(cached, first), saved.find(first)[1]) >= len(first) - 1:
+                    self.engine.chat_note = day
+                    break
+        return self.tokenizer.encode_chat(messages, self.effort, self.direct, today=self.engine.chat_note)
 
     def open_chat_session(self, messages, max_tokens=128):
         from .muse_chat import visible_text
@@ -345,7 +380,7 @@ class MuseChatBackend:
                 raise _InvalidRequest('Expected message content without tool calls')
             content = _extract_content(msg['content'])
             clean.append({'role': msg['role'], 'content': content})
-        ids = self.tokenizer.encode_chat(clean, self.effort, self.direct)
+        ids = self._encode(clean)
         # Unlike MTP, Muse clamps the final draft to the remaining budget.
         budget = min(max_tokens, self.engine.n_ctx - len(ids))
         if budget < 1:
@@ -363,6 +398,9 @@ class MuseChatBackend:
         with self._infer_lock:
             self._closed = True
             if self._owns_resources:
+                saved = getattr(self.engine, 'saved_chats', None)
+                if saved is not None:
+                    saved.close()
                 self.engine.close()
                 self.tokenizer.close()
                 self._owns_resources = False
@@ -793,6 +831,11 @@ def run_server(
         httpd.server_close()
 
 
+def _stop(signum, frame):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
 def _main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="WayraLLM local OpenAI-compatible text server.")
     model = parser.add_mutually_exclusive_group(required=True)
@@ -810,6 +853,16 @@ def _main(argv: Optional[List[str]] = None) -> int:
                         help="Verify long repeats of the prompt in one streamed pass (default: on)")
     parser.add_argument("--muse-reuse-cache", action=argparse.BooleanOptionalAction, default=None,
                         help="Reuse the KV of the prompt prefix shared with the previous request (default: on)")
+    parser.add_argument("--muse-saved-chats", metavar="DIR",
+                        help="Save the KV cache of every conversation in this private folder, in the background, and reuse "
+                             "it when the conversation returns, also after a restart (default: off)")
+    parser.add_argument("--muse-saved-chats-disk-gb", type=float, metavar="GB", help="Size limit of that folder; the least recently used go first (default: 10)")
+    parser.add_argument("--muse-saved-chats-ram-gb", type=float, metavar="GB",
+                        help="Memory for blocks waiting to be written; above 0.25 the rest keeps recent blocks (default: 0.25)")
+    parser.add_argument("--muse-saved-chats-days", type=float, metavar="DAYS",
+                        help="Delete what has not been used for so many days (default: 30; 0: never)")
+    parser.add_argument("--muse-saved-chats-block", type=int, metavar="TOKENS",
+                        help="Tokens per block, a multiple of 64 up to 2048 (default: 256)")
     model.add_argument("--qwen4-trunk", help="Path to Qwen4 trunk GGUF (-00001-of-00002.gguf)")
     parser.add_argument("--qwen4-ple", default=None, help="Optional path to Qwen4 PLE shard (-00002-of-00002.gguf)")
     parser.add_argument("--model-name", help="Model ID exposed on /v1/models")
@@ -837,6 +890,13 @@ def _main(argv: Optional[List[str]] = None) -> int:
             parser.error("Qwen4 expert options cannot be used with Muse")
         if args.muse_drafter == "":
             parser.error("--muse-drafter requires a non-empty path")
+        if args.muse_saved_chats is not None and (not args.muse_saved_chats or args.muse_reuse_cache is False):
+            parser.error("--muse-saved-chats needs a folder and --muse-reuse-cache")
+        for name, value, least, most in (("disk-gb", args.muse_saved_chats_disk_gb, 1, 1e6), ("ram-gb", args.muse_saved_chats_ram_gb, 0.125, 1e6),
+                                         ("days", args.muse_saved_chats_days, 0, 1e5), ("block", args.muse_saved_chats_block, 64, 2048)):
+            if value is not None and (args.muse_saved_chats is None or not least <= value <= most or (name == "block" and value % 64)):
+                parser.error(f"--muse-saved-chats-{name} needs --muse-saved-chats and a value from {least} to {most:g}"
+                             + (", a multiple of 64" if name == "block" else ""))
         policy = args.muse_draft_policy or 'adaptive'
         backend = MuseChatBackend.from_gguf(
             args.muse_model, drafter=None if args.n_draft == 0 else args.muse_drafter,
@@ -847,11 +907,17 @@ def _main(argv: Optional[List[str]] = None) -> int:
             direct=args.muse_direct, draft_policy=policy,
             copy_spans=True if args.muse_copy_spans is None else args.muse_copy_spans,
             reuse_cache=True if args.muse_reuse_cache is None else args.muse_reuse_cache,
+            saved_chats=args.muse_saved_chats, saved_chats_disk_gb=args.muse_saved_chats_disk_gb or 10,
+            saved_chats_ram_gb=args.muse_saved_chats_ram_gb or 0.25, saved_chats_block=args.muse_saved_chats_block or 256,
+            saved_chats_days=30 if args.muse_saved_chats_days is None else args.muse_saved_chats_days,
         )
     else:
         if (args.muse_drafter or args.muse_cpu_layers is not None or args.muse_prefill_batch
                 or args.muse_direct or args.muse_effort or args.muse_draft_policy
-                or args.muse_copy_spans is not None or args.muse_reuse_cache is not None):
+                or args.muse_copy_spans is not None or args.muse_reuse_cache is not None
+                or args.muse_saved_chats is not None
+                or args.muse_saved_chats_disk_gb is not None or args.muse_saved_chats_ram_gb is not None
+                or args.muse_saved_chats_days is not None or args.muse_saved_chats_block is not None):
             parser.error("Muse options require --muse-model")
         backend = Qwen4ChatBackend.from_gguf(
             args.qwen4_trunk, ple=args.qwen4_ple, n_ctx=args.n_ctx, threads=args.threads,
@@ -859,6 +925,8 @@ def _main(argv: Optional[List[str]] = None) -> int:
             n_draft=1 if args.n_draft is None else args.n_draft,
         )
     try:
+        if args.muse_saved_chats:               # finish writing on a plain kill or a container stop
+            signal.signal(signal.SIGTERM, _stop)
         run_server(
             port=args.port,
             host=args.host,

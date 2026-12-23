@@ -3,6 +3,7 @@
 One sequence, text token ids only, greedy decoding.
 """
 import ctypes as C
+import logging
 import operator
 import os
 import threading
@@ -12,6 +13,9 @@ from pathlib import Path
 
 import numpy as np
 
+from . import muse_saved
+
+_LOG = logging.getLogger(__name__)
 _LIB = Path(__file__).resolve().parent / "csrc" / "libwayra_muse.so"
 _PLUGINS = str(Path(os.environ.get("LLAMA_CPP", "/sandbox/llama.cpp")) / "build-hip/bin")
 N_VOCAB, MAX_BATCH, MAX_ROWS = 202048, 128, 16
@@ -47,6 +51,11 @@ def _load(path):
         ("wmg_draft", C.c_int, [C.c_void_p, C.c_int32, C.c_int, C.c_float, i32]),
         ("wmg_draft_p", C.c_int, [C.c_void_p, C.c_int32, C.c_int, i32, f32]),
         ("wmg_truncate", C.c_int, [C.c_void_p, C.c_int64, C.c_int64]),
+        ("wmg_get_rows", C.c_int, [C.c_void_p, C.c_int64, C.c_int64, C.c_int, C.POINTER(C.c_uint8), C.c_int64]),
+        ("wmg_put_rows", C.c_int, [C.c_void_p, C.c_int64, C.c_int64, C.c_int, C.POINTER(C.c_uint8), C.c_int64]),
+        ("wmg_pack", C.c_int64, [C.POINTER(C.c_uint8), C.c_int64, C.c_int, C.c_int, C.POINTER(C.c_uint8), C.c_int64]),
+        ("wmg_unpack", C.c_int, [C.POINTER(C.c_uint8), C.c_int64, C.c_int64, C.c_int, C.c_int, C.POINTER(C.c_uint8)]),
+        ("wmg_rebuild", C.c_int, [C.c_void_p, C.c_int64]),
         ("wmg_stats", None, [C.c_void_p, f64]),
     ):
         try:
@@ -113,6 +122,27 @@ class _CopySpans:
         return span if agree >= _SPAN_AGREE and len(span) + 1 >= STREAM_MIN else []
 
 
+class RowCodec:
+    """Lossless compression of saved rows by the engine library."""
+    def __init__(self, lib, draft):
+        self.lib, self.tensors = lib, ((26, 0), (78, 10 * bool(draft)))     # with 512 and 2,048 bytes per position
+
+    def pack(self, kind, n, rows):
+        out = np.empty(rows.nbytes + sum(self.tensors[kind]), np.uint8)
+        size = self.lib.wmg_pack(_ptr(rows, C.c_uint8), n, *self.tensors[kind], _ptr(out, C.c_uint8), out.nbytes)
+        if size < 0:
+            raise ValueError("rows cannot be packed")
+        packed = muse_saved.buffer(size)
+        packed[:] = out[:size]
+        return packed
+
+    def unpack(self, kind, n, packed):
+        small, big = self.tensors[kind]
+        rows = muse_saved.buffer(n * (512 * small + 2048 * big))
+        bad = self.lib.wmg_unpack(_ptr(packed, C.c_uint8), packed.nbytes, n, small, big, _ptr(rows, C.c_uint8))
+        return None if bad else rows
+
+
 class WayraMuse:
     """Native Muse Glimmer session. The first `cpu_layers` of the 52 layers run on the CPU, the rest on the GPU.
 
@@ -124,6 +154,9 @@ class WayraMuse:
     # Token ids whose KV the session holds, or None if unknown (see _forget and _resume).
     _cached = None
     _suspended = _touched = False
+    # Optional muse_saved.SavedChats. `chat_note` is stored with the chat that the next request starts or continues.
+    saved_chats = None
+    chat_note = _note = ""
 
     def __init__(self, model, drafter=None, *, n_ctx=2048, threads=6, cpu_layers=47, fast_kernel=True,
                  plugins=_PLUGINS, lib=_LIB, prefill_batch=DEFAULT_BATCH):
@@ -252,6 +285,18 @@ class WayraMuse:
         keep, limit = 0, min(len(cached or ()), len(tokens) - 1)
         while keep < limit and cached[keep] == tokens[keep]:
             keep += 1
+        if self.saved_chats is not None:
+            tried = None
+            for _ in range(8):                      # an unusable piece is removed; then try what is left
+                blocks, there = self.saved_chats.find(tokens, self.n_ctx)
+                if there - keep < muse_saved.MIN_GAIN or blocks == tried:
+                    break
+                tried = blocks
+                if self._load(blocks, there):
+                    self.saved_chats.touch(blocks, there)
+                    cached, keep = range(blocks[-1].end), there
+                    break
+                cached, keep = None, 0              # the session's own conversation is gone
         if keep:
             rc = self.lib.wmg_truncate(self._session(), len(cached), keep)
             if rc < 0:
@@ -260,6 +305,36 @@ class WayraMuse:
                 return keep
         self.reset()
         return 0
+
+    def _save(self, tokens, final=True):
+        """Save the session's rows; `tokens` is all that it holds."""
+        def get(a, b, kind):
+            rows = muse_saved.buffer(self.saved_chats.row_bytes[kind] * (b - a))
+            if self.lib.wmg_get_rows(self._session(), a, b, kind, _ptr(rows, C.c_uint8), rows.nbytes):
+                return None
+            return rows
+        try:
+            return self.saved_chats.save(tokens, self.chat_note, get, final)
+        except (OSError, MemoryError) as exc:       # saving must never cost the answer
+            _LOG.warning("chat not saved: %s", exc)
+            return False
+
+    def _load(self, blocks, n):
+        """Replace the session's conversation with saved blocks, enough to resume at `n`; False if that is not possible."""
+        h = self._session()
+        ok = self.lib.wmg_rebuild(h, blocks[-1].end) == 0
+        try:
+            for block, kind, rows in self.saved_chats.rows(blocks, n) if ok else ():
+                if self.lib.wmg_put_rows(h, block.start, block.end, kind, _ptr(rows, C.c_uint8), rows.nbytes):
+                    ok = False
+                    break
+        except (LookupError, OSError, MemoryError) as exc:
+            _LOG.warning("saved chat not used: %s", exc)
+            return False
+        if not ok or self.lib.wmg_rebuild(h, 0):
+            _LOG.warning("saved chat not used: %s", self._error())
+            return False
+        return True
 
     def _emit(self, token):
         # Calls made while the consumer holds the stream mark it as touched.
@@ -330,13 +405,20 @@ class WayraMuse:
         self._touched = False
         if reuse_cache:
             start = self._resume(tokens)
+            self._note = self.chat_note
         else:
             self.reset()
             start = 0
+        saving, saved = reuse_cache and self.saved_chats is not None, start
         t0 = time.perf_counter()
         for i in range(start, len(tokens), self.prefill_batch):
             chunk = tokens[i:i + self.prefill_batch]
             ids = self.decode(chunk, int(i + len(chunk) == len(tokens)))
+            if saving and i + len(chunk) - saved >= muse_saved.CHECKPOINT and i + len(chunk) < len(tokens):
+                saved = i + len(chunk)
+                self._save(tokens[:saved], final=False)
+        if saving:
+            self._save(tokens)
         kv = list(tokens)  # what the session holds: the prompt, then each step's anchor and accepted guesses
         out = [ids[-1]]
         t1 = time.perf_counter()

@@ -396,14 +396,17 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   888 tokens and its prefill took 3.6 s instead of 25.0 s. Reuse needs
   identical tokens. The date and effort setting sit at the top of the prompt,
   so a new day, another effort or another conversation starts almost fresh.
-  With `--n-ctx` above 2048, a conversation past about 2,200 tokens is
-  prefilled from scratch whenever the previous answer, hidden part included,
-  ran over about 110 tokens (at the default prefill batch): the sliding-window
-  cache has already overwritten what reuse needs. Prefill batches differ from
-  a fresh request, so near-tie tokens can differ. `--no-muse-reuse-cache`
-  always starts fresh; use it if clients who share a server should not be able
-  to tell from response times what others sent. In Python, pass
-  `reuse_cache=True` to `generate()`.
+  With `--n-ctx` above 2048 this also works in long chats: the last 8,192
+  positions that left the sliding-window cache are kept in ordinary memory
+  (59 KiB each with the drafter). Cutting back further than that starts fresh.
+  Prefill batches differ from a fresh request, so near-tie tokens can differ.
+  `--no-muse-reuse-cache` always starts fresh; use it if clients who share a
+  server should not be able to tell from response times what others sent. In
+  Python, pass `reuse_cache=True` to `generate()`.
+- The server works on one conversation at a time. `--muse-saved-chats DIR` (off
+  by default) saves the cache of every prompt it has read, so a conversation can
+  be picked up again after another one, after a restart or after a crash. See
+  [Saved chats](#saved-chats-storage-and-deployment).
 - Text only, one generation at a time, no tools. `stream: false` returns JSON.
   Only `to=user` text is returned. The generation budget includes hidden tokens
   and framing, so a short limit can produce an empty response with `length`.
@@ -429,6 +432,56 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   reuse. The failed model disappears from `/v1/models` and new requests return
   HTTP 503 `model_unavailable`. Close or exhaust `generate_stream()` before
   starting another generation on the same engine.
+
+
+#### Saved chats: storage and deployment
+
+`--muse-saved-chats DIR` writes to a folder in the background while the server
+answers. Treat that folder like the data folder of a database.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--muse-saved-chats DIR` | off | The folder. It is created if missing. |
+| `--muse-saved-chats-disk-gb` | 10 | Size limit. The least recently used blocks are deleted first. |
+| `--muse-saved-chats-days` | 30 | Blocks not used for this long are deleted, checked hourly while the server runs; 0 keeps them. It goes by the system clock and is no guaranteed erasure. |
+| `--muse-saved-chats-ram-gb` | 0.25 | Memory for blocks waiting to be written, freed once they are on disk. Anything above 0.25 keeps recent blocks in memory, which spares only the reading from disk. |
+| `--muse-saved-chats-block` | 256 | Tokens per block, a multiple of 64 up to 2048. Smaller blocks share more between similar chats but make more files. |
+
+- **Containers:** mount a persistent volume at the folder, for example
+  `-v wayra-chats:/data/chats` with `--muse-saved-chats /data/chats`. Without one
+  the chats disappear with the container.
+- **Permissions:** the folder must belong to the user running the server and be
+  closed to others (`chmod 700`), or the server refuses to start. The files
+  contain the conversations and are not encrypted. Use an encrypted disk if that
+  matters, and include the folder when you delete a user's data.
+- **One server per folder.** A second one is refused. Use a local disk: the lock
+  and the ordering of writes are not reliable on every network file system.
+- **Space:** a conversation takes roughly 60 MB per 1,000 tokens at first and
+  about 1.6 GB at 128k. The server stops saving when less than about 5 GB of the
+  disk is free, logs a warning and keeps answering. Other programs can still
+  fill the disk.
+- **Crashes:** each block is a separate file, synced and then renamed, so a crash
+  leaves no half-written blocks. Lost is what was still being written, normally
+  the last seconds; while a long prompt is being read, up to the last 4,096
+  tokens. Damaged files are detected by checksum and ignored.
+- **Stopping:** Ctrl+C or SIGTERM finishes the pending writes: 1 to 2 seconds when
+  idle. A running answer first has to reach the end of its current step, and a
+  client that stopped reading can hold it for 30 seconds. Give a container a
+  minute, for example `docker stop -t 60`; if it is killed earlier, only the
+  pending writes are lost.
+- **Several clients:** response times can tell a client that someone else sent the
+  same text before, now also days later. Give clients who must not learn that
+  their own server and folder.
+- **Turning it off:** expiry runs only in a server that uses the folder. If you
+  stop using the option, delete the folder yourself.
+- **Backups are not needed.** Losing the folder costs only the time to read the
+  prompts again. It is safe to delete it while the server is stopped.
+- **Updates:** the files fit only the model and drafter files they were made with,
+  and one block size. Others are ignored, count towards the limit and go first.
+
+Compression is lossless and saves about 16%. A conversation continued on a later
+day keeps the date it started with, since the date is part of the prompt, as
+long as its first prompt is still saved.
 
 ## Example Python Notebook
 
