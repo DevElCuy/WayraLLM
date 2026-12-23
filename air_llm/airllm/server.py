@@ -307,7 +307,7 @@ class MuseChatBackend:
 
     @classmethod
     def from_gguf(cls, model, *, drafter=None, n_ctx=2048, threads=6, cpu_layers=48,
-                  prefill_batch=128, saved_chats=None, saved_chats_disk_gb=10, saved_chats_ram_gb=0.25,
+                  prefill_batch=224, saved_chats=None, saved_chats_disk_gb=10, saved_chats_ram_gb=0.25,
                   saved_chats_days=30, saved_chats_block=256, **options):
         from .muse_chat import MuseTokenizer
         from .muse_native import RowCodec, WayraMuse
@@ -843,7 +843,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--muse-drafter", help="Matching Muse 1.5 DFlash-2 GGUF (optional)")
     parser.add_argument("--muse-cpu-layers", type=int, help="Muse CPU layers (default: 48)")
     parser.add_argument("--muse-prefill-batch", type=int, choices=range(128, 225), metavar="128..224",
-                        help="Muse prompt batch (default: 128; larger batches use more VRAM)")
+                        help="Muse prompt batch (default: 224; smaller batches are slower but use less VRAM)")
     parser.add_argument("--muse-direct", action="store_true", help="Prefill the assistant-to-user header")
     parser.add_argument("--muse-effort", choices=('low', 'medium', 'high', 'xhigh'))
     parser.add_argument("--muse-draft-policy", choices=('adaptive', 'fixed'),
@@ -903,7 +903,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
             n_ctx=args.n_ctx, threads=args.threads,
             cpu_layers=48 if args.muse_cpu_layers is None else args.muse_cpu_layers,
             n_draft=(15 if policy == 'adaptive' else 3) if args.n_draft is None else args.n_draft,
-            prefill_batch=args.muse_prefill_batch or 128, reasoning_effort=args.muse_effort or 'low',
+            prefill_batch=args.muse_prefill_batch or 224, reasoning_effort=args.muse_effort or 'low',
             direct=args.muse_direct, draft_policy=policy,
             copy_spans=True if args.muse_copy_spans is None else args.muse_copy_spans,
             reuse_cache=True if args.muse_reuse_cache is None else args.muse_reuse_cache,

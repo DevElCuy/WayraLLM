@@ -362,7 +362,7 @@ bash airllm/csrc/build_muse.sh
 python -m airllm.server \
   --muse-model /models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --muse-drafter /models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
-  --muse-cpu-layers 48 --muse-prefill-batch 224
+  --muse-cpu-layers 48
 ```
 
 ```bash
@@ -420,10 +420,12 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   Socket inactivity is limited to 30 seconds; this is not a generation timeout.
   Shutdown waits for active native calls. Use a process supervisor if you need
   a hard deadline.
-- The default prompt batch is 128. The optional 224 setting lets a 129–224
-  token prompt stream the CPU layers to the GPU once instead of processing
-  two batches. It uses extra VRAM and can change rounding. If memory is tight,
-  use 128 or increase `--muse-cpu-layers` (up to 52). The Python equivalent is
+- The server reads prompts in batches of 224 tokens. On the RX 6400 that reads
+  a 2,240-token prompt in 57 s instead of 69 s with batches of 128, and uses
+  about 50 MiB more VRAM. It can change rounding, so near-tie tokens can differ.
+  If memory is tight, use `--muse-prefill-batch 128` or increase
+  `--muse-cpu-layers` (up to 52); `--n-ctx 131072` needs 49 on a 4 GB card. In
+  Python the default is still 128; use
   `WayraMuse(..., cpu_layers=48, prefill_batch=224)`. When calling `decode`
   directly, chunk by `engine.prefill_batch` (legacy `MAX_BATCH` remains 128).
 - A cancelled request keeps what it computed for the next request. A native

@@ -320,12 +320,12 @@ def test_muse_cli(monkeypatch):
 
     monkeypatch.setattr(server.MuseChatBackend, 'from_gguf', load)
     monkeypatch.setattr(server, 'run_server', lambda **kw: None)
-    server._main(['--muse-model', 'target', '--muse-drafter', 'draft', '--muse-prefill-batch', '224'])
+    server._main(['--muse-model', 'target', '--muse-drafter', 'draft', '--muse-prefill-batch', '160'])
     assert opened['path'] == 'target' and opened['drafter'] == 'draft'
-    assert opened['prefill_batch'] == 224 and opened['n_draft'] == 15 and opened['closed']
+    assert opened['prefill_batch'] == 160 and opened['n_draft'] == 15 and opened['closed']
     assert opened['draft_policy'] == 'adaptive' and opened['copy_spans'] is True and opened['reuse_cache'] is True
     server._main(['--muse-model', 'target', '--muse-drafter', 'unused', '--n-draft', '0', '--no-muse-reuse-cache'])
-    assert opened['reuse_cache'] is False
+    assert opened['reuse_cache'] is False and opened['prefill_batch'] == 224
     assert opened['drafter'] is None and opened['n_draft'] == 0
     server._main(['--muse-model', 'target', '--muse-drafter', 'draft', '--muse-draft-policy', 'fixed',
                   '--no-muse-copy-spans'])
