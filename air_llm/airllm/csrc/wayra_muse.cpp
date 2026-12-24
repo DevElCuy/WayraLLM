@@ -24,13 +24,18 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
 #include <fcntl.h>
+#include <fstream>
 #include <immintrin.h>
 #include <map>
 #include <memory>
+#include <pthread.h>
+#include <sched.h>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
@@ -40,6 +45,44 @@
 #include <vector>
 
 namespace wmg {
+// Many CPUs show each real core as two or more. Two of our threads on one core slow down all of them, because every step
+// waits for the slowest. Picks one CPU per real core out of `cpus`; empty if the system does not tell.
+static std::vector<int> real_cores(const std::string & root, const std::vector<int> & cpus) {
+    std::set<std::string> seen;
+    std::vector<int> out;
+    for (int cpu : cpus) {
+        std::string same;                      // the CPUs on this core, such as "0,6"
+        if (!std::getline(std::ifstream(root + "/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list"), same) || same.empty()) return {};
+        if (seen.insert(same).second) out.push_back(cpu);
+    }
+    return out;
+}
+// How many CPUs' worth of time a container may use, from its cpu.max ("200000 100000" is 2); 0 for no limit.
+static int cpu_quota(const std::string & file) {
+    double quota, period;
+    std::ifstream in(file);
+    return in >> quota >> period && quota > 0 && period > 0 ? std::max(1, int(quota / period)) : 0;
+}
+static std::vector<int> allowed_cpus() {       // containers and taskset can limit them
+    cpu_set_t set;
+    std::vector<int> out;
+    if (!pthread_getaffinity_np(pthread_self(), sizeof set, &set))
+        for (int i = 0; i < CPU_SETSIZE; ++i) if (CPU_ISSET(i, &set)) out.push_back(i);
+    return out;
+}
+// Restores where the calling thread may run. ggml ties it to a CPU, and threads it starts later would inherit that.
+struct OnCpu {
+    cpu_set_t old;
+    const bool known = !pthread_getaffinity_np(pthread_self(), sizeof old, &old);
+    explicit OnCpu(int cpu = -1) {
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        if (known && cpu >= 0) { CPU_SET(cpu, &one); pthread_setaffinity_np(pthread_self(), sizeof one, &one); }
+    }
+    ~OnCpu() { if (known) pthread_setaffinity_np(pthread_self(), sizeof old, &old); }
+    OnCpu(const OnCpu &) = delete;
+};
+
 
 constexpr int64_t N = 6656, NFF = 19968, HEAD = 128, NHEAD = 32, NKV = 2, VOCAB = 202048, NLAYER = 52;
 constexpr int64_t WINDOW = 2048, TMAX = 224;
@@ -600,7 +643,7 @@ struct Engine {
     int n_cpu, n_ctx, batch_cap;
     int64_t ring;                      // cells of the sliding caches
     bool fast, has_draft;              // fast: our CPU kernels, otherwise ggml's
-    int n_threads = 0;
+    int n_threads = 0, own_cpu = -1;    // own_cpu: where the calling thread computes, -1 if ggml sees to it
 
     Side G, H;                         // GPU, host
     ggml_tensor * h_in, * h_out, * h_tap;                                  // host
@@ -639,7 +682,12 @@ struct Engine {
         has_draft = drafter && *drafter;
         if (ctx < 1 || ctx > 131072) fail("context must be 1..131072");
         if (cpu_layers < 1 || cpu_layers > NLAYER) fail("CPU layers must be 1..52");
-        if (threads < 1 || threads > 64) fail("bad thread count");
+        if (threads < 0 || threads > 64) fail("bad thread count");
+        const auto cpus = allowed_cpus(), cores = real_cores("/sys/devices/system/cpu", cpus);
+        if (!threads) {
+            const int quota = cpu_quota("/sys/fs/cgroup/cpu.max");
+            threads = std::clamp<int>(cores.empty() ? cpus.size() : cores.size(), 1, quota ? std::min(quota, 64) : 64);
+        }
         n_threads = threads;
         if (batch_cap < 128 || batch_cap > TMAX) fail("prefill batch must be 128..224");
         // A batch writes all its rows before attention. Preserve the entire
@@ -659,7 +707,17 @@ struct Engine {
         if (!gpu) fail("no GPU backend");
         cpu = ggml_backend_cpu_init();
         auto tpp = ggml_threadpool_params_default(threads);
-        tp = ggml_threadpool_new(&tpp);
+        const char * pin = std::getenv("WAYRA_PIN_THREADS");
+        if (size_t(threads) <= cores.size() && cores[threads - 1] < GGML_MAX_N_THREADS && !(pin && !std::strcmp(pin, "0"))) {
+            for (int i = 0; i < threads; ++i) tpp.cpumask[cores[i]] = true;
+            tpp.strict_cpu = true;                                     // one thread per CPU
+        }
+        {
+            OnCpu keep;
+            tp = ggml_threadpool_new(&tpp);
+            // without OpenMP, ggml ties the calling thread down here and not again for each graph
+            if (const auto now = allowed_cpus(); tpp.strict_cpu && now.size() == 1) own_cpu = now[0];
+        }
         if (!cpu || !tp) fail("cannot start the CPU backend");
         ggml_backend_cpu_set_n_threads(cpu, threads);
         ggml_backend_cpu_set_threadpool(cpu, tp);
@@ -1203,6 +1261,7 @@ struct Engine {
             st.stream += since(t0);
         } else {
             set(h_in, e.data(), sizeof(float) * N * n);
+            OnCpu here(own_cpu);
             if (ggml_backend_graph_compute(cpu, p.cpu.g) != GGML_STATUS_SUCCESS) fail("CPU graph failed");
             st.cpu += since(t0);
         }
@@ -1412,6 +1471,11 @@ llama_model * wmg_vocab_open(const char * path) {
 int wmg_needs_reopen(void * h) {
     return !h || static_cast<wmg::Engine *>(h)->needs_reopen;
 }
+// One CPU per real core out of `cpus`, for tests. Returns how many.
+int wmg_real_cores(const char * root, const int32_t * cpus, int n, int32_t * out) {
+    GUARD(-1, const auto r = wmg::real_cores(root, {cpus, cpus + n}); std::copy(r.begin(), r.end(), out); return int(r.size());)
+}
+int wmg_cpu_quota(const char * file) { GUARD(-1, return wmg::cpu_quota(file);) }
 // The CPU attention on its own, computed in `shares` parts, for tests. Layouts are described in muse_attention.hpp.
 void wmg_attention(const float * q, const uint16_t * k, const uint16_t * v, const uint16_t * mask, const int32_t * cells,
                    int64_t n, int rows, int shares, float * out) {

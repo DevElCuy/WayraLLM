@@ -429,6 +429,11 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   Python the default is still 128; use
   `WayraMuse(..., cpu_layers=48, prefill_batch=224)`. When calling `decode`
   directly, chunk by `engine.prefill_batch` (legacy `MAX_BATCH` remains 128).
+- By default Muse runs one CPU thread per real core. It asks the system which
+  CPUs share a core, respects `taskset` and container CPU limits, and keeps
+  each thread on its own core while it computes. Set the number with `--threads`;
+  set `WAYRA_PIN_THREADS=0` to let the system place the threads, for example
+  if other heavy programs run on the same CPU.
 - A cancelled request keeps what it computed for the next request. A native
   graph failure instead requires reopening the engine or restarting the
   server: cached plans and partially written KV state may no longer be safe to

@@ -306,7 +306,7 @@ class MuseChatBackend:
         return not self._closed and not getattr(self.engine, "needs_reopen", False)
 
     @classmethod
-    def from_gguf(cls, model, *, drafter=None, n_ctx=2048, threads=6, cpu_layers=48,
+    def from_gguf(cls, model, *, drafter=None, n_ctx=2048, threads=0, cpu_layers=48,
                   prefill_batch=224, saved_chats=None, saved_chats_disk_gb=10, saved_chats_ram_gb=0.25,
                   saved_chats_days=30, saved_chats_block=256, **options):
         from .muse_chat import MuseTokenizer
@@ -869,7 +869,8 @@ def _main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     parser.add_argument("--n-ctx", type=int, default=2048, help="Context size (default: 2048)")
-    parser.add_argument("--threads", type=int, default=6, help="CPU worker threads (default: 6)")
+    parser.add_argument("--threads", type=int, default=0,
+                        help="CPU worker threads (default: one per real core for Muse, 6 for Qwen4)")
     parser.add_argument("--hot-mib", type=int, default=0, help="VRAM hot-expert budget in MiB (default: 0)")
     parser.add_argument("--hot-counts", default=None, help="Path to .npy [41, 256] expert count table for --hot-mib")
     parser.add_argument(
@@ -920,7 +921,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
                 or args.muse_saved_chats_days is not None or args.muse_saved_chats_block is not None):
             parser.error("Muse options require --muse-model")
         backend = Qwen4ChatBackend.from_gguf(
-            args.qwen4_trunk, ple=args.qwen4_ple, n_ctx=args.n_ctx, threads=args.threads,
+            args.qwen4_trunk, ple=args.qwen4_ple, n_ctx=args.n_ctx, threads=args.threads or 6,
             hot_mib=args.hot_mib, hot_counts=args.hot_counts, hot_adapt_interval=args.hot_adapt_interval,
             n_draft=1 if args.n_draft is None else args.n_draft,
         )

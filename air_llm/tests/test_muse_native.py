@@ -1,5 +1,7 @@
 """Tests for native Muse Glimmer engine wrapper and proposer hooks."""
+import ctypes
 import os
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,6 +17,52 @@ needs_gpu = pytest.mark.skipif(
     os.environ.get("WAYRA_MUSE_GPU") != "1" or not MODEL_PATH.exists() or not DFLASH_PATH.exists(),
     reason="opt-in GPU test with real checkpoint",
 )
+
+
+def _real_cores(root, cpus):
+    fn = m._load(m._LIB).wmg_real_cores
+    out = (ctypes.c_int32 * len(cpus))()
+    return list(out[:fn(str(root).encode(), (ctypes.c_int32 * len(cpus))(*cpus), len(cpus), out)])
+
+
+@needs_lib
+@pytest.mark.parametrize("siblings, cpus, want", [
+    ({0: "0,6", 1: "1,7", 6: "0,6", 7: "1,7"}, [0, 1, 6, 7], [0, 1]),          # numbered core by core, then again
+    ({0: "0-1", 1: "0-1", 2: "2-3", 3: "2-3"}, [0, 1, 2, 3], [0, 2]),          # neighbours share a core
+    ({0: "0-1", 1: "0-1", 2: "2", 3: "3"}, [0, 1, 2, 3], [0, 2, 3]),           # only some cores are doubled
+    ({0: "0", 1: "1"}, [0, 1], [0, 1]),                                        # no doubling
+    ({0: "0,6", 1: "1,7", 6: "0,6", 7: "1,7"}, [6, 7], [6, 7]),                # limited to the second halves
+    ({0: "0,6", 6: "0,6"}, [0, 6], [0]),                                       # limited to a single core
+    ({0: "0,6"}, [0, 1], []),                                                  # the system does not tell
+])
+def test_one_cpu_per_real_core(tmp_path, siblings, cpus, want):
+    for cpu, text in siblings.items():
+        d = tmp_path / f"cpu{cpu}" / "topology"
+        d.mkdir(parents=True)
+        (d / "thread_siblings_list").write_text(text + "\n")
+    assert _real_cores(tmp_path, cpus) == want
+
+
+@needs_lib
+@pytest.mark.parametrize("text, want", [("max 100000", 0), ("200000 100000", 2), ("250000 100000", 2), ("50000 100000", 1), ("", 0), (None, 0)])
+def test_container_cpu_quota(tmp_path, text, want):
+    file = tmp_path / "cpu.max"
+    if text is not None:
+        file.write_text(text + "\n")
+    assert m._load(m._LIB).wmg_cpu_quota(str(file).encode()) == want
+
+
+@needs_gpu
+def test_threads_are_not_left_tied_to_a_cpu():
+    before = os.sched_getaffinity(0)
+    with m.WayraMuse(MODEL_PATH, DFLASH_PATH, cpu_layers=48) as engine:
+        assert os.sched_getaffinity(0) == before
+        engine.decode([1, 2, 3], 1)
+        assert os.sched_getaffinity(0) == before
+        seen = []
+        t = threading.Thread(target=lambda: seen.append(os.sched_getaffinity(0)))
+        t.start(); t.join()
+        assert seen == [before]
 
 
 @needs_lib

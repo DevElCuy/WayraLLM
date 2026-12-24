@@ -57,6 +57,8 @@ def _load(path):
         ("wmg_unpack", C.c_int, [C.POINTER(C.c_uint8), C.c_int64, C.c_int64, C.c_int, C.c_int, C.POINTER(C.c_uint8)]),
         ("wmg_rebuild", C.c_int, [C.c_void_p, C.c_int64]),
         ("wmg_stats", None, [C.c_void_p, f64]),
+        ("wmg_real_cores", C.c_int, [C.c_char_p, i32, C.c_int, i32]),
+        ("wmg_cpu_quota", C.c_int, [C.c_char_p]),
     ):
         try:
             fn = getattr(lib, name)
@@ -158,12 +160,12 @@ class WayraMuse:
     saved_chats = None
     chat_note = _note = ""
 
-    def __init__(self, model, drafter=None, *, n_ctx=2048, threads=6, cpu_layers=47, fast_kernel=True,
+    def __init__(self, model, drafter=None, *, n_ctx=2048, threads=0, cpu_layers=47, fast_kernel=True,
                  plugins=_PLUGINS, lib=_LIB, prefill_batch=DEFAULT_BATCH):
         self.handle = None
         self.needs_reopen = False
         self.n_ctx = _integer(n_ctx, "context size", 1, 131072)
-        threads = _integer(threads, "threads", 1, 64)
+        threads = _integer(threads, "threads", 0, 64)  # 0: one per real core
         cpu_layers = _integer(cpu_layers, "CPU layers", 1, 52)
         prefill_batch = _integer(prefill_batch, "prefill_batch", DEFAULT_BATCH, MAX_PREFILL_BATCH)
         draft_path = os.fsencode(drafter) if drafter is not None else b""
