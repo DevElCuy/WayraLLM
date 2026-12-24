@@ -400,9 +400,14 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   positions that left the sliding-window cache are kept in ordinary memory
   (59 KiB each with the drafter). Cutting back further than that starts fresh.
   Prefill batches differ from a fresh request, so near-tie tokens can differ.
+  The cache takes memory as the conversation grows: about 1.5 GiB for a full
+  `--n-ctx 131072`. Leave that much free, or a long chat will start to swap.
   `--no-muse-reuse-cache` always starts fresh; use it if clients who share a
   server should not be able to tell from response times what others sent. In
   Python, pass `reuse_cache=True` to `generate()`.
+- The Muse server does not load PyTorch and uses the system's ROCm library. A Python
+  program that imports torch before the engine gets the copy inside torch instead,
+  which can keep one CPU core busy while idle.
 - The server works on one conversation at a time. `--muse-saved-chats DIR` (off
   by default) saves the cache of every prompt it has read, so a conversation can
   be picked up again after another one, after a restart or after a crash. See

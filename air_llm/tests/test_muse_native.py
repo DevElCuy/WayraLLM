@@ -2,6 +2,7 @@
 import ctypes
 import os
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -63,6 +64,34 @@ def test_threads_are_not_left_tied_to_a_cpu():
         t = threading.Thread(target=lambda: seen.append(os.sched_getaffinity(0)))
         t.start(); t.join()
         assert seen == [before]
+
+
+def _memory_mib():
+    """Unshared memory of this process, and what it has in memory of the model files."""
+    files = anon = 0
+    name = ""
+    for line in open("/proc/self/smaps"):
+        key, *rest = line.split()
+        if not key.endswith(":"):
+            name = line
+        elif key == "Rss:" and ".gguf" in name:
+            files += int(rest[0])
+        elif key == "Anonymous:":
+            anon += int(rest[0])
+    return anon // 1024, files // 1024
+
+
+@needs_gpu
+def test_opening_does_not_keep_unneeded_memory():
+    before, _ = _memory_mib()
+    with m.WayraMuse(MODEL_PATH, DFLASH_PATH, n_ctx=131072, cpu_layers=50) as engine:
+        time.sleep(1)                       # the driver may bring pages back a little later
+        anon, files = _memory_mib()
+        assert files < 300                  # the drafter and the layers on the card are about 2,900 MiB
+        assert anon - before < 600          # the cache of a full chat is about 1,700 MiB
+        engine.decode([1, 2, 3], 1)
+        engine.reset()
+        assert _memory_mib()[0] - before < 600
 
 
 @needs_lib

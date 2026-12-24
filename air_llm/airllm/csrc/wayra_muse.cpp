@@ -42,6 +42,7 @@
 #include <sys/stat.h>
 #include <tuple>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace wmg {
@@ -157,6 +158,14 @@ struct File {
         if (id < 0 || std::string(gguf_get_val_str(g, id)) != want) fail(std::string("expected a GGUF of type ") + want);
     }
 };
+
+// Gives the whole pages inside [p, p+n) back to the system and returns their range as offsets (0, 0 if none). File pages are
+// read again when needed; anonymous pages read as zero.
+static std::pair<size_t, size_t> drop_pages(const void * p, size_t n) {
+    const uintptr_t page = sysconf(_SC_PAGESIZE), a = uintptr_t(p), i = (a + page - 1) / page * page, j = (a + n) / page * page;
+    if (j <= i || madvise(reinterpret_cast<void *>(i), j - i, MADV_DONTNEED)) return {0, 0};
+    return {i - a, j - a};
+}
 
 // ---------------------------------------------------------------- Q4_K x Q8_K for several right-hand sides
 struct BlockQ4K { uint16_t d, dmin; uint8_t scales[12]; uint8_t qs[128]; };
@@ -809,8 +818,20 @@ struct Engine {
         wbuf = ggml_backend_alloc_ctx_tensors(wctx, gpu);
         if (!wbuf) fail("not enough VRAM for the weights; use more CPU layers");
         ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        for (auto & [nm, t] : w)  ggml_backend_tensor_set(t, f->data(nm), 0, ggml_nbytes(t));
-        for (auto & [nm, t] : dw) ggml_backend_tensor_set(t, fd->data(nm), 0, ggml_nbytes(t));
+        // Through a small buffer: the driver may keep the source pages of a copy in memory for as long as the process lives.
+        // tensor_set waits for the copy, so the buffer can be reused; tensor_set_async would not.
+        std::vector<uint8_t> piece(size_t(4) << 20);
+        const auto upload = [&piece](ggml_tensor * t, const uint8_t * d) {
+            const size_t n = ggml_nbytes(t);
+            for (size_t i = 0, k; i < n; i += k) {
+                k = std::min(n - i, piece.size());
+                memcpy(piece.data(), d + i, k);
+                ggml_backend_tensor_set(t, piece.data(), i, k);
+            }
+            drop_pages(d, n);       // the card has its own copy now
+        };
+        for (auto & [nm, t] : w)  upload(t, f->data(nm));
+        for (auto & [nm, t] : dw) upload(t, fd->data(nm));
     }
 
     void side(Side & s, ggml_context * c, int l0, int l1) {
@@ -921,7 +942,11 @@ struct Engine {
         GraphOperation operation{needs_reopen};
         for (auto b : {dma, gpu}) if (b) ggml_backend_synchronize(b);
         ggml_backend_buffer_clear(gbuf, 0);
-        ggml_backend_buffer_clear(cbuf, 0);
+        // Zero the host cache by giving its pages back: they read as zero and take no memory until they are used.
+        auto * c = static_cast<uint8_t *>(ggml_backend_buffer_get_base(cbuf));
+        const size_t size = ggml_backend_buffer_get_size(cbuf);
+        const auto [i, j] = drop_pages(c, size);
+        memset(c, 0, i); memset(c + j, 0, size - j);
         ring_pos.assign(ring, -1); dring_pos.assign(ring, -1); full_pos.assign(pad(n_ctx), -1);
         past.clear(); dpast.clear();
         rebuilding = 0;
