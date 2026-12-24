@@ -82,16 +82,22 @@ def _memory_mib():
 
 
 @needs_gpu
-def test_opening_does_not_keep_unneeded_memory():
+def test_only_the_cpu_layers_stay_in_memory():
+    layers = 11_990                         # MiB, 50 layers in small blocks; 12,980 in the file
     before, _ = _memory_mib()
-    with m.WayraMuse(MODEL_PATH, DFLASH_PATH, n_ctx=131072, cpu_layers=50) as engine:
-        time.sleep(1)                       # the driver may bring pages back a little later
+
+    def check():
+        time.sleep(1)                       # the driver may bring file pages back a little later
         anon, files = _memory_mib()
-        assert files < 300                  # the drafter and the layers on the card are about 2,900 MiB
-        assert anon - before < 600          # the cache of a full chat is about 1,700 MiB
-        engine.decode([1, 2, 3], 1)
+        assert files < 300
+        assert anon - before < layers + 600     # the cache of a full chat is about 1,700 MiB
+
+    with m.WayraMuse(MODEL_PATH, DFLASH_PATH, n_ctx=131072, cpu_layers=50) as engine:
+        check()
+        engine.decode(list(range(1, 65)), 1)    # long enough to go through the GPU
+        check()
         engine.reset()
-        assert _memory_mib()[0] - before < 600
+        check()
 
 
 @needs_lib

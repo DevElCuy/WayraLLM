@@ -30,6 +30,7 @@
 #include <exception>
 #include <fcntl.h>
 #include <fstream>
+#include <future>
 #include <immintrin.h>
 #include <map>
 #include <memory>
@@ -63,6 +64,13 @@ static int cpu_quota(const std::string & file) {
     double quota, period;
     std::ifstream in(file);
     return in >> quota >> period && quota > 0 && period > 0 ? std::max(1, int(quota / period)) : 0;
+}
+// Memory the system could give to programs without swapping, in bytes; 0 if unknown.
+static size_t available_memory() {
+    std::ifstream in("/proc/meminfo");
+    std::string key, rest;
+    for (size_t kib; in >> key >> kib; std::getline(in, rest)) if (key == "MemAvailable:") return kib << 10;
+    return 0;
 }
 static std::vector<int> allowed_cpus() {       // containers and taskset can limit them
     cpu_set_t set;
@@ -105,6 +113,7 @@ struct File {
     ggml_context * meta = nullptr;
     uint8_t * base = nullptr;
     size_t size = 0;
+    int fd = -1;
 
     // Delegate so ~File also runs on a partial load (including mmap failure).
     File() = default;
@@ -112,21 +121,18 @@ struct File {
         gguf_init_params p{true, &meta};
         g = gguf_init_from_file(path, p);
         if (!g) fail(std::string("cannot read ") + path);
-        const int fd = open(path, O_RDONLY);
+        fd = open(path, O_RDONLY);
         struct stat st{};
         if (fd < 0) fail(std::string("cannot open ") + path);
-        if (fstat(fd, &st)) {
-            close(fd);
-            fail(std::string("cannot stat ") + path);
-        }
+        if (fstat(fd, &st)) fail(std::string("cannot stat ") + path);
         size = st.st_size;
         void * m = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
-        close(fd);
         if (m == MAP_FAILED) fail("mmap failed");
         base = static_cast<uint8_t *>(m);
     }
     ~File() {
         if (base) munmap(base, size);
+        if (fd >= 0) close(fd);
         if (g) gguf_free(g);
         if (meta) ggml_free(meta);
     }
@@ -323,12 +329,119 @@ static void tile8(int64_t nb, const uint8_t * w, size_t rs, const BlockQ8K * con
     for (int t = 0; t < NT; ++t) _mm256_storeu_ps(out + t * os, _mm256_add_ps(acc[t], accm[t]));
 }
 
+// Muse's Q4_K blocks have eight scales of 1 and eight equal offsets, so 133 of the 144 bytes hold everything. Less memory to
+// read is what makes this faster on the CPU; the GPU gets the original bytes back.
+#pragma pack(push, 1)
+struct SmallBlock { uint16_t d, dmin; uint8_t offset, qs[128]; };
+#pragma pack(pop)
+static_assert(sizeof(SmallBlock) == 133, "small block layout");
+
+static void shrink(const BlockQ4K & x, SmallBlock & s) {
+    s.d = x.d; s.dmin = x.dmin; s.offset = x.scales[4] & 63;
+    memcpy(s.qs, x.qs, sizeof s.qs);
+}
+static inline void expand(const SmallBlock & s, BlockQ4K & x) {
+    x.d = s.d; x.dmin = s.dmin;
+    memset(x.scales, 1, 4);
+    memset(x.scales + 4, s.offset | (s.offset >> 4) << 6, 4);
+    memset(x.scales + 8, 1 | (s.offset & 15) << 4, 4);
+    memcpy(x.qs, s.qs, sizeof s.qs);
+}
+
+// dot_q4k for small blocks: with scales of 1 the products of a block can be summed in 16 bits (at most 8 x 2 x 15 x 128 = 30720)
+template <int R> static void dot_small(int64_t nb, const SmallBlock * x, const BlockQ8K * const * y, float * out) {
+    const __m256i low = _mm256_set1_epi8(0xF), one = _mm256_set1_epi16(1);
+    __m256 acc[R];
+    __m128 accm[R];
+    for (int r = 0; r < R; ++r) { acc[r] = _mm256_setzero_ps(); accm[r] = _mm_setzero_ps(); }
+    for (int64_t i = 0; i < nb; ++i) {
+        const __m128i mins = _mm_set1_epi16(x[i].offset);
+        const float d = half(x[i].d), dmin = half(x[i].dmin);
+        __m256i sum[R];
+        for (int r = 0; r < R; ++r) sum[r] = _mm256_setzero_si256();
+        for (int j = 0; j < 4; ++j) {
+            const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[i].qs + 32 * j));
+            const __m256i ql = _mm256_and_si256(q, low), qh = _mm256_and_si256(_mm256_srli_epi16(q, 4), low);
+            for (int r = 0; r < R; ++r) {
+                const __m256i * p = reinterpret_cast<const __m256i *>(y[r][i].qs + 64 * j);
+                sum[r] = _mm256_add_epi16(sum[r], _mm256_add_epi16(_mm256_maddubs_epi16(ql, _mm256_loadu_si256(p)),
+                                                                   _mm256_maddubs_epi16(qh, _mm256_loadu_si256(p + 1))));
+            }
+        }
+        for (int r = 0; r < R; ++r) {
+            const __m256i bs = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(y[r][i].bsums));
+            const __m128i hs = _mm_hadd_epi16(_mm256_castsi256_si128(bs), _mm256_extracti128_si256(bs, 1));
+            accm[r] = _mm_fmadd_ps(_mm_set1_ps(-y[r][i].d * dmin), _mm_cvtepi32_ps(_mm_madd_epi16(mins, hs)), accm[r]);
+            acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(y[r][i].d * d), _mm256_cvtepi32_ps(_mm256_madd_epi16(sum[r], one)), acc[r]);
+        }
+    }
+    for (int r = 0; r < R; ++r) {
+        __m128 m = _mm_add_ps(accm[r], _mm_movehl_ps(accm[r], accm[r]));
+        m = _mm_add_ss(m, _mm_movehdup_ps(m));
+        out[r] = hsum(acc[r]) + _mm_cvtss_f32(m);
+    }
+}
+
+// tile8 for small blocks
+template <int NT>
+static void tile8_small(int64_t nb, const uint8_t * w, size_t rs, const BlockQ8K * const * y, float * out, int64_t os) {
+    const __m256i low = _mm256_set1_epi8(0xF), one = _mm256_set1_epi16(1);
+    __m256 acc[NT], accm[NT];
+    for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); accm[t] = _mm256_setzero_ps(); }
+    for (int64_t i = 0; i < nb; ++i) {
+        const SmallBlock * x[8];
+        alignas(16) uint16_t dd[8], dm[8];
+        alignas(32) int32_t offset[8];
+        for (int k = 0; k < 8; ++k) {
+            x[k] = reinterpret_cast<const SmallBlock *>(w + k * rs) + i;
+            dd[k] = x[k]->d; dm[k] = x[k]->dmin; offset[k] = x[k]->offset;
+        }
+        const __m256 d8 = _mm256_cvtph_ps(_mm_load_si128(reinterpret_cast<const __m128i *>(dd)));
+        const __m256 m8 = _mm256_cvtph_ps(_mm_load_si128(reinterpret_cast<const __m128i *>(dm)));
+        const __m256i mins = _mm256_load_si256(reinterpret_cast<const __m256i *>(offset));
+        __m256i tot[NT];
+        for (int t = 0; t < NT; ++t) tot[t] = _mm256_setzero_si256();
+        for (int j = 0; j < 4; ++j) {
+            __m256i g[8], r[8];
+            for (int k = 0; k < 8; ++k) r[k] = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[k]->qs + 32 * j));
+            transpose8(r, g);
+            for (int h = 0; h < 2; ++h) {
+                __m256i a[NT];
+                for (int t = 0; t < NT; ++t) a[t] = _mm256_setzero_si256();
+#pragma GCC unroll 1
+                for (int q = 0; q < 8; ++q) {
+                    const __m256i wq = h ? _mm256_and_si256(_mm256_srli_epi16(g[q], 4), low) : _mm256_and_si256(g[q], low);
+                    for (int t = 0; t < NT; ++t) {
+                        int32_t xv;
+                        memcpy(&xv, y[t][i].qs + 64 * j + 32 * h + 4 * q, 4);
+                        a[t] = _mm256_add_epi16(a[t], _mm256_maddubs_epi16(wq, _mm256_set1_epi32(xv)));
+                    }
+                }
+                for (int t = 0; t < NT; ++t) tot[t] = _mm256_add_epi32(tot[t], _mm256_madd_epi16(a[t], one));
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            int32_t sum = 0;
+            for (int k = 0; k < 16; ++k) sum += y[t][i].bsums[k];
+            const float yd = y[t][i].d;
+            acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(d8, _mm256_set1_ps(yd)), _mm256_cvtepi32_ps(tot[t]), acc[t]);
+            accm[t] = _mm256_fmadd_ps(_mm256_mul_ps(m8, _mm256_set1_ps(-yd)), _mm256_cvtepi32_ps(_mm256_mullo_epi32(mins, _mm256_set1_epi32(sum))), accm[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) _mm256_storeu_ps(out + t * os, _mm256_add_ps(acc[t], accm[t]));
+}
+template <int R> static void dot_any(int64_t nb, const uint8_t * x, bool small, const BlockQ8K * const * y, float * out) {
+    if (small) dot_small<R>(nb, reinterpret_cast<const SmallBlock *>(x), y, out);
+    else       dot_q4k<R>(nb, reinterpret_cast<const BlockQ4K *>(x), y, out);
+}
+
 struct Mul {                           // one CPU matmul; rows are handed out in chunks
     const uint8_t * w;
+    bool small;
     int64_t cols, rows;
     std::atomic<int64_t> next{0};
     std::atomic<int> done{0};
-    Mul(const uint8_t * w, int64_t cols, int64_t rows) : w(w), cols(cols), rows(rows) {}
+    Mul(const uint8_t * w, bool small, int64_t cols, int64_t rows) : w(w), small(small), cols(cols), rows(rows) {}
 };
 
 static void op_quantize(ggml_tensor * dst, int ith, int nth, void *) {
@@ -343,7 +456,8 @@ static void op_mul(ggml_tensor * dst, int, int nth, void * ud) {
     auto & m = *static_cast<Mul *>(ud);
     const auto * xq = dst->src[0];
     const int64_t nt = dst->ne[1], nb = m.cols / 256, chunk = 32;
-    const size_t row = nb * sizeof(BlockQ4K);
+    const size_t row = nb * (m.small ? sizeof(SmallBlock) : sizeof(BlockQ4K));
+    const auto tile = m.small ? tile8_small<8> : tile8<8>;
     const BlockQ8K * y[TMAX];
     for (int64_t t = 0; t < nt; ++t) y[t] = reinterpret_cast<const BlockQ8K *>(static_cast<const uint8_t *>(xq->data) + t * xq->nb[1]);
     // full groups of 8 tokens go through the 8-row tile; the rest through dot_q4k as before
@@ -351,17 +465,17 @@ static void op_mul(ggml_tensor * dst, int, int nth, void * ud) {
     float * out = static_cast<float *>(dst->data);
     for (int64_t r0; (r0 = m.next.fetch_add(chunk, std::memory_order_relaxed)) < m.rows;) {
         for (int64_t r = r0; r < std::min(r0 + chunk, m.rows); r += 8)
-            for (int64_t t = 0; t < full; t += 8) tile8<8>(nb, m.w + r * row, row, y + t, out + t * m.rows + r, m.rows);
+            for (int64_t t = 0; t < full; t += 8) tile(nb, m.w + r * row, row, y + t, out + t * m.rows + r, m.rows);
         for (int64_t r = r0; r < std::min(r0 + chunk, m.rows); ++r) {
-            const auto * x = reinterpret_cast<const BlockQ4K *>(m.w + r * row);
+            const auto * x = m.w + r * row;
             float v[4];
             for (int64_t t = full; t < nt; t += 4) {
                 const int k = std::min<int64_t>(4, nt - t);
                 switch (k) {
-                    case 1: dot_q4k<1>(nb, x, y + t, v); break;
-                    case 2: dot_q4k<2>(nb, x, y + t, v); break;
-                    case 3: dot_q4k<3>(nb, x, y + t, v); break;
-                    default: dot_q4k<4>(nb, x, y + t, v); break;
+                    case 1: dot_any<1>(nb, x, m.small, y + t, v); break;
+                    case 2: dot_any<2>(nb, x, m.small, y + t, v); break;
+                    case 3: dot_any<3>(nb, x, m.small, y + t, v); break;
+                    default: dot_any<4>(nb, x, m.small, y + t, v); break;
                 }
                 for (int i = 0; i < k; ++i) static_cast<float *>(dst->data)[(t + i) * m.rows + r] = v[i];
             }
@@ -649,6 +763,15 @@ struct Engine {
     ggml_gallocr_t galloc = nullptr, calloc_ = nullptr;
     size_t gsize = 0, csize = 0;
     std::map<std::string, ggml_tensor *> w, cw, dw;
+    // CPU layers as small blocks, by the address of the original. On their way to the GPU they are expanded in `slots`.
+    std::map<const void *, const SmallBlock *> small;
+    uint8_t * smallmem = nullptr;
+    size_t smallsize = 0;
+    static constexpr int    NSLOT = 4;
+    static constexpr size_t SLOT = (size_t(8) << 20) / sizeof(BlockQ4K);    // blocks
+    ggml_backend_buffer_t slots = nullptr;
+    ggml_backend_event_t copied[NSLOT] = {};
+    int slot = 0;
     int n_cpu, n_ctx, batch_cap;
     int64_t ring;                      // cells of the sliding caches
     bool fast, has_draft;              // fast: our CPU kernels, otherwise ggml's
@@ -711,6 +834,7 @@ struct Engine {
         if (gpu) if (auto * dev = ggml_backend_get_device(gpu)) {
             bool events = true;
             for (auto * e : {ready, unused, layer_done}) for (int i = 0; i < 2; ++i) events &= (e[i] = ggml_backend_event_new(dev)) != nullptr;
+            for (auto & e : copied) events &= (e = ggml_backend_event_new(dev)) != nullptr;
             if (events) dma = ggml_backend_dev_init(dev, nullptr);         // else everything uses one queue, in order
         }
         if (!gpu) fail("no GPU backend");
@@ -742,11 +866,13 @@ struct Engine {
         for (auto b : {dma, gpu}) if (b) ggml_backend_synchronize(b);
         plans.clear();
         for (auto a : {galloc, calloc_}) if (a) ggml_gallocr_free(a);
-        for (auto b : {wbuf, cwbuf, gbuf, cbuf}) if (b) ggml_backend_buffer_free(b);
+        if (smallmem) munmap(smallmem, smallsize);
+        for (auto b : {wbuf, cwbuf, gbuf, cbuf, slots}) if (b) ggml_backend_buffer_free(b);
         for (auto c : {wctx, cwctx, gctx, cctx, stctx}) if (c) ggml_free(c);
         if (cpu) ggml_backend_free(cpu);
         if (tp) ggml_threadpool_free(tp);
         for (auto * e : {ready, unused, layer_done}) for (int i = 0; i < 2; ++i) if (e[i]) ggml_backend_event_free(e[i]);
+        for (auto e : copied) if (e) ggml_backend_event_free(e);
         if (dma) ggml_backend_free(dma);
         if (gpu) ggml_backend_free(gpu);
     }
@@ -832,6 +958,63 @@ struct Engine {
         };
         for (auto & [nm, t] : w)  upload(t, f->data(nm));
         for (auto & [nm, t] : dw) upload(t, fd->data(nm));
+        const char * keep = std::getenv("WAYRA_SMALL_BLOCKS");
+        if (fast && !(keep && !std::strcmp(keep, "0"))) shrink_layers();
+    }
+    // Replaces the CPU layers' matrices by small blocks. A matrix with a block that would not come back exactly stays as it is.
+    void shrink_layers() {
+        const auto bytes = [](ggml_tensor * t) { return GGML_PAD(ggml_nelements(t) / 256 * sizeof(SmallBlock), 64); };
+        for (auto & [nm, t] : cw) if (t->type == GGML_TYPE_Q4_K) smallsize += bytes(t);
+        // The file's pages can be dropped when memory runs short, small blocks only swapped: keep the file if it would be tight.
+        if (const size_t have = available_memory(); have && have < smallsize + (size_t(2) << 30)) { smallsize = 0; return; }
+        void * m = mmap(nullptr, smallsize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) fail("not enough memory for the CPU layers");
+        smallmem = static_cast<uint8_t *>(m);
+        madvise(m, smallsize, MADV_HUGEPAGE);          // fewer address lookups; only a hint
+        auto * p = smallmem;
+        for (auto & [nm, t] : cw) if (t->type == GGML_TYPE_Q4_K) {
+            const int64_t n = ggml_nelements(t) / 256;
+            const auto * x = static_cast<const BlockQ4K *>(t->data);
+            auto * s = reinterpret_cast<SmallBlock *>(p);
+            std::atomic<bool> exact{true};
+            std::vector<std::future<void>> pool;       // waits for its threads even if starting one fails
+            const auto part = [&, x, s](int i) {
+                for (int64_t b = n * i / n_threads; b < n * (i + 1) / n_threads; ++b) {
+                    BlockQ4K back;
+                    shrink(x[b], s[b]);
+                    expand(s[b], back);
+                    if (memcmp(&back, x + b, sizeof back)) { exact = false; return; }
+                }
+            };
+            for (int i = 1; i < n_threads; ++i) pool.push_back(std::async(std::launch::async, part, i));
+            part(0);
+            for (auto & th : pool) th.get();
+            if (!exact) continue;
+            small[t->data] = s;
+            p += bytes(t);
+            // Out of the file cache too: with both copies in memory the system would start to swap.
+            if (const auto [i, j] = drop_pages(x, ggml_nbytes(t)); j > i)
+                posix_fadvise(f->fd, static_cast<const uint8_t *>(t->data) - f->base + i, j - i, POSIX_FADV_DONTNEED);
+        }
+        if (small.empty()) return;
+        auto * type = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(gpu));
+        slots = ggml_backend_buft_alloc_buffer(type ? type : ggml_backend_cpu_buffer_type(), NSLOT * SLOT * sizeof(BlockQ4K));
+        if (!slots) fail("not enough memory for the copy buffers");
+    }
+    // Copies a matrix of a CPU layer to the GPU through queue q, in order with what is already queued there.
+    void to_gpu(ggml_backend_t q, ggml_tensor * dst, const ggml_tensor * src) {
+        const auto it = small.find(src->data);
+        if (it == small.end()) return ggml_backend_tensor_set_async(q, dst, src->data, 0, ggml_nbytes(dst));
+        const size_t n = ggml_nelements(src) / 256;
+        for (size_t b = 0, k; b < n; b += k, slot = (slot + 1) % NSLOT) {
+            k = std::min(n - b, SLOT);
+            if (dma) ggml_backend_event_synchronize(copied[slot]);      // its previous copy may still be under way; returns at once if there was none
+            else if (!slot) ggml_backend_synchronize(q);
+            auto * x = static_cast<BlockQ4K *>(ggml_backend_buffer_get_base(slots)) + slot * SLOT;
+            for (size_t i = 0; i < k; ++i) expand(it->second[b + i], x[i]);
+            ggml_backend_tensor_set_async(q, dst, x, b * sizeof *x, k * sizeof *x);
+            if (dma) ggml_backend_event_record(copied[slot], q);
+        }
     }
 
     void side(Side & s, ggml_context * c, int l0, int l1) {
@@ -983,7 +1166,9 @@ struct Engine {
     }
     ggml_tensor * linear(ggml_tensor * weight, In in) {
         if (!in.q) return ggml_mul_mat(c, weight, in.x);
-        muls->emplace_back(static_cast<const uint8_t *>(weight->data), weight->ne[0], weight->ne[1]);
+        const auto it = small.find(weight->data);
+        const bool is_small = it != small.end();
+        muls->emplace_back(is_small ? reinterpret_cast<const uint8_t *>(it->second) : static_cast<const uint8_t *>(weight->data), is_small, weight->ne[0], weight->ne[1]);
         return ggml_custom_4d(c, GGML_TYPE_F32, weight->ne[1], in.x->ne[1], 1, 1, &in.q, 1, op_mul, GGML_N_TASKS_MAX, &muls->back());
     }
     ggml_tensor * attend(ggml_backend_t be, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * kc, ggml_tensor * vc,
@@ -1212,7 +1397,7 @@ struct Engine {
         auto load = [&](int l, int part) {
             const int half = part % 2;
             if (dma && used[half]) ggml_backend_event_wait(q, unused[half]);
-            for (const char * nm : parts()[part]) ggml_backend_tensor_set_async(q, sw.at(nm), cw.at(name(l, nm))->data, 0, ggml_nbytes(sw.at(nm)));
+            for (const char * nm : parts()[part]) to_gpu(q, sw.at(nm), cw.at(name(l, nm)));
             if (part == 0 && p0) {                 // the previous layer's rows were read back before its half was released
                 const size_t size = row * std::min(sliding(l) ? nring : nfull, p0);
                 ggml_backend_tensor_set_async(q, s_k, H.k[l]->data, 0, size);

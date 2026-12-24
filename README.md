@@ -405,6 +405,11 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   `--no-muse-reuse-cache` always starts fresh; use it if clients who share a
   server should not be able to tell from response times what others sent. In
   Python, pass `reuse_cache=True` to `generate()`.
+- At start the CPU layers are converted to a smaller block format, without loss: 1 GiB
+  less memory and about 9% faster writing, for 6 to 7 seconds more at start. They are
+  then ordinary memory: the system can swap it out if it runs short, and two Muse
+  processes do not share it. The file is used as it is when less than 2 GiB would stay
+  available, or with `WAYRA_SMALL_BLOCKS=0`.
 - The Muse server does not load PyTorch and uses the system's ROCm library. A Python
   program that imports torch before the engine gets the copy inside torch instead,
   which can keep one CPU core busy while idle.
