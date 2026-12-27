@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -54,22 +55,30 @@ struct File {
     ggml_context * meta = nullptr;
     uint8_t * base = nullptr;
     size_t size = 0;
+    int fd = -1;
 
     explicit File(const char * path) {
         gguf_init_params p{true, &meta};
         g = gguf_init_from_file(path, p);
         if (!g) fail(std::string("cannot read ") + path);
-        int fd = open(path, O_RDONLY);
+        fd = open(path, O_RDONLY);
         struct stat st{};
-        if (fd < 0 || fstat(fd, &st)) fail(std::string("cannot open ") + path);
+        if (fd < 0 || fstat(fd, &st)) {
+            if (fd >= 0) { close(fd); fd = -1; }
+            fail(std::string("cannot open ") + path);
+        }
         size = st.st_size;
         void * m = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
-        close(fd);
-        if (m == MAP_FAILED) fail("mmap failed");
+        if (m == MAP_FAILED) {
+            close(fd);
+            fd = -1;
+            fail("mmap failed");
+        }
         base = static_cast<uint8_t *>(m);
     }
     ~File() {
         if (base) munmap(base, size);
+        if (fd >= 0) close(fd);
         if (g) gguf_free(g);
         if (meta) ggml_free(meta);
     }
@@ -79,6 +88,23 @@ struct File {
         const size_t off = gguf_get_data_offset(g) + gguf_get_tensor_offset(g, id);
         if (off + gguf_get_tensor_size(g, id) > size) fail(std::string("truncated tensor ") + name);
         return base + off;
+    }
+    void drop_span(const void * ptr, size_t nb) const {
+        if (!base || nb == 0) return;
+        const long raw_pg = sysconf(_SC_PAGESIZE);
+        const size_t pg = raw_pg > 0 ? size_t(raw_pg) : 4096;
+        const uintptr_t base_u = reinterpret_cast<uintptr_t>(base);
+        const uintptr_t p_u = reinterpret_cast<uintptr_t>(ptr);
+        if (p_u < base_u || p_u + nb > base_u + size) return;
+        const uintptr_t a = (p_u + pg - 1) & ~uintptr_t(pg - 1);
+        const uintptr_t b = (p_u + nb) & ~uintptr_t(pg - 1);
+        if (b > a) {
+            madvise(reinterpret_cast<void *>(a), b - a, MADV_DONTNEED);
+            if (fd >= 0) posix_fadvise(fd, off_t(a - base_u), off_t(b - a), POSIX_FADV_DONTNEED);
+        }
+    }
+    void set_random() const {
+        if (base && size) madvise(base, size, MADV_RANDOM);
     }
 };
 
@@ -216,6 +242,7 @@ struct Engine {
         ggml_cpu_init();
         f = std::make_unique<File>(trunk);
         fp = std::make_unique<File>(plep);
+        fp->set_random();
         check_meta();
         gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
         if (!gpu) fail("no GPU backend");
@@ -295,7 +322,20 @@ struct Engine {
         wbuf = ggml_backend_alloc_ctx_tensors(wctx, gpu);
         if (!wbuf) fail("not enough VRAM for the dense weights");
         ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        for (auto & [name, t] : w) ggml_backend_tensor_set(t, f->data(name.c_str()), 0, ggml_nbytes(t));
+        for (auto & [name, t] : w) {
+            const uint8_t * ptr = f->data(name.c_str());
+            const size_t nb = ggml_nbytes(t);
+            ggml_backend_tensor_set(t, ptr, 0, nb);
+            f->drop_span(ptr, nb);
+        }
+        for (int i = 0; i < n; ++i) {
+            const std::string name = gguf_get_tensor_name(f->g, i);
+            if (name.find("indexer") != std::string::npos) {
+                if (auto * it = ggml_get_tensor(f->meta, name.c_str())) {
+                    f->drop_span(f->data(name.c_str()), ggml_nbytes(it));
+                }
+            }
+        }
 
         auto expert = [&](const std::string & name, int64_t in) {
             auto * t = ggml_get_tensor(f->meta, name.c_str());

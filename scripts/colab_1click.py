@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""Serve Muse Glimmer 1.5 30B with WayraLLM on a Colab T4 runtime."""
+"""Serve Muse Glimmer 1.5 30B or Qwen4-35B-A3B with WayraLLM on a Colab T4 runtime."""
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 import platform
 import secrets
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+from typing import Dict, Optional, Tuple
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -26,6 +30,280 @@ LLAMA_TAG = "b13040"
 LLAMA_URL = "https://github.com/ggml-org/llama.cpp"
 CLOUDFLARED_TAG = "2026.12.2"
 CLOUDFLARED_SHA256 = "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2"
+MAX_GGUF_HEADER_BYTES = 32 << 20
+MIN_FREE_DISK_HEADROOM_BYTES = 2 << 30
+
+# Standard GGML quantization (block_size, type_size) byte table for exact EOF extent checks.
+GGML_TYPE_SIZES: Dict[int, Tuple[int, int]] = {
+    0: (1, 4),      # F32
+    1: (1, 2),      # F16
+    2: (32, 18),    # Q4_0
+    3: (32, 20),    # Q4_1
+    6: (32, 22),    # Q5_0
+    7: (32, 24),    # Q5_1
+    8: (32, 34),    # Q8_0
+    9: (32, 36),    # Q8_1
+    10: (256, 84),  # Q2_K
+    11: (256, 110), # Q3_K
+    12: (256, 144), # Q4_K
+    13: (256, 176), # Q5_K
+    14: (256, 210), # Q6_K
+    15: (256, 292), # Q8_K
+    16: (256, 66),  # IQ2_XXS
+    17: (256, 74),  # IQ2_XS
+    18: (256, 98),  # IQ3_XXS
+    19: (256, 50),  # IQ1_S
+    20: (32, 18),   # IQ4_NL
+    21: (256, 110), # IQ3_S
+    22: (256, 82),  # IQ2_S
+    23: (256, 136), # IQ4_XS
+    24: (1, 1),     # I8
+    25: (1, 2),     # I16
+    26: (1, 4),     # I32
+    27: (1, 8),     # I64
+    28: (1, 8),     # F64
+    29: (256, 56),  # IQ1_M
+    30: (1, 2),     # BF16
+    34: (256, 54),  # TQ1_0
+    35: (256, 66),  # TQ2_0
+    39: (32, 17),   # MXFP4
+    40: (64, 36),   # NVFP4
+    41: (128, 18),  # Q1_0
+    42: (64, 18),   # Q2_0
+    43: (1, 1),     # F8_E4M3
+    143: (128, 28), # PTQ1_0
+}
+
+
+@dataclass(frozen=True)
+class ArtifactSpec:
+    filename: str
+    size: int
+    sha256: str
+    arch: Optional[str]
+    template_sha256: Optional[str]
+
+
+@dataclass(frozen=True)
+class PresetSpec:
+    model_id: str
+    hf_repo: str
+    hf_revision: str
+    c_source: str
+    so_name: str
+    default_n_ctx: int
+    max_n_ctx: int
+    default_n_draft: int
+    max_n_draft: int
+    default_max_vram_mib: Optional[int]
+    artifacts: Tuple[ArtifactSpec, ...]
+
+
+PRESETS: Dict[str, PresetSpec] = {
+    "muse-glimmer-1.5-30b": PresetSpec(
+        model_id=MODEL_ID,
+        hf_repo=HF_REPO,
+        hf_revision=HF_REVISION,
+        c_source="wayra_muse.cpp",
+        so_name="libwayra_muse.so",
+        default_n_ctx=16640,
+        max_n_ctx=131072,
+        default_n_draft=0,
+        max_n_draft=15,
+        default_max_vram_mib=None,
+        artifacts=(
+            ArtifactSpec(
+                filename=MODEL_FILE,
+                size=15686273440,
+                sha256="ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+                arch="muse-glimmer",
+                template_sha256="ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+            ),
+        ),
+    ),
+    "qwen4-35b-a3b": PresetSpec(
+        model_id="qwen4-35b-a3b",
+        hf_repo="unsloth/Qwen4-35B-A3B-GGUF",
+        hf_revision="3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+        c_source="wayra_qwen4.cpp",
+        so_name="libwayra_qwen4.so",
+        default_n_ctx=2048,
+        max_n_ctx=2048,
+        default_n_draft=1,
+        max_n_draft=3,
+        default_max_vram_mib=3900,
+        artifacts=(
+            ArtifactSpec(
+                filename="UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+                size=11876524128,
+                sha256="a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b",
+                arch="qwen4exp",
+                template_sha256="50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78",
+            ),
+            ArtifactSpec(
+                filename="UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+                size=11520258240,
+                sha256="419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                arch=None,
+                template_sha256=None,
+            ),
+        ),
+    ),
+}
+
+_SCALAR_FMTS = {
+    0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i",
+    6: "<f", 7: "<B", 10: "<Q", 11: "<q", 12: "<d",
+}
+
+
+def verify_gguf_file(
+    path: Path,
+    *,
+    expected_size: Optional[int] = None,
+    expected_sha256: Optional[str] = None,
+    expected_arch: Optional[str] = None,
+    expected_template_sha256: Optional[str] = None,
+    forbid_template: bool = False,
+    drop_page_cache: bool = False,
+    max_header_bytes: int = MAX_GGUF_HEADER_BYTES,
+) -> None:
+    """Validate GGUF header, chat template, contiguous tensor extents to EOF, and SHA-256 on one FD."""
+    with path.open("rb") as file:
+        fd = file.fileno()
+        stat0 = os.fstat(fd)
+        file_size = stat0.st_size
+        if expected_size is not None and file_size != expected_size:
+            raise RuntimeError(f"{path.name}: expected {expected_size} bytes, got {file_size}")
+        header_limit = min(file_size, max_header_bytes)
+        header = file.read(header_limit)
+        pos = 0
+
+        def take(n: int) -> bytes:
+            nonlocal pos
+            if n < 0 or pos + n > len(header):
+                raise RuntimeError(f"{path.name}: GGUF header truncated or exceeds {max_header_bytes} bytes")
+            chunk = header[pos : pos + n]
+            pos += n
+            return chunk
+
+        def unpack(fmt: str):
+            return struct.unpack(fmt, take(struct.calcsize(fmt)))
+
+        def read_str() -> str:
+            (length,) = unpack("<Q")
+            return take(length).decode("utf-8", errors="surrogateescape")
+
+        def read_val(vtype: int):
+            if vtype in _SCALAR_FMTS:
+                (val,) = unpack(_SCALAR_FMTS[vtype])
+                return bool(val) if vtype == 7 else val
+            if vtype == 8:
+                return read_str()
+            if vtype == 9:
+                elem_type, count = unpack("<IQ")
+                if count > 1_000_000:
+                    raise RuntimeError(f"{path.name}: GGUF metadata array count {count} exceeds safety cap")
+                if elem_type in _SCALAR_FMTS:
+                    efmt = _SCALAR_FMTS[elem_type]
+                    raw = take(struct.calcsize(efmt) * count)
+                    vals = list(struct.unpack(f"<{count}{efmt[1:]}", raw))
+                    return [bool(x) for x in vals] if elem_type == 7 else vals
+                if elem_type == 8:
+                    return [read_str() for _ in range(count)]
+                raise RuntimeError(f"{path.name}: unsupported GGUF array element type {elem_type}")
+            raise RuntimeError(f"{path.name}: unsupported GGUF metadata value type {vtype}")
+
+        magic, version, tensor_count, kv_count = unpack("<4sIQQ")
+        if magic != b"GGUF" or version not in (2, 3):
+            raise RuntimeError(f"{path.name}: invalid GGUF magic/version ({magic!r}, v{version})")
+        if tensor_count < 1 or tensor_count > 65536 or kv_count > 65536:
+            raise RuntimeError(f"{path.name}: unreasonable GGUF tensor/KV count ({tensor_count}, {kv_count})")
+
+        meta = {}
+        for _ in range(kv_count):
+            key = read_str()
+            (vtype,) = unpack("<I")
+            meta[key] = read_val(vtype)
+
+        alignment = meta.get("general.alignment", 32)
+        if type(alignment) is not int or alignment <= 0 or (alignment & (alignment - 1)) != 0:
+            raise RuntimeError(f"{path.name}: invalid GGUF alignment {alignment!r}")
+
+        arch = meta.get("general.architecture")
+        if expected_arch is not None and arch != expected_arch:
+            raise RuntimeError(f"{path.name}: expected GGUF architecture {expected_arch!r}, got {arch!r}")
+
+        tmpl = meta.get("tokenizer.chat_template")
+        if forbid_template and tmpl is not None:
+            raise RuntimeError(f"{path.name}: unexpected chat_template in secondary shard")
+        if expected_template_sha256 is not None:
+            if not isinstance(tmpl, str):
+                raise RuntimeError(f"{path.name}: missing tokenizer.chat_template")
+            try:
+                tmpl_bytes = tmpl.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise RuntimeError(f"{path.name}: tokenizer.chat_template is not valid UTF-8") from exc
+            actual_tmpl_sha = hashlib.sha256(tmpl_bytes).hexdigest()
+            if actual_tmpl_sha != expected_template_sha256:
+                raise RuntimeError(
+                    f"{path.name}: tokenizer.chat_template SHA-256 mismatch "
+                    f"({actual_tmpl_sha} != {expected_template_sha256})"
+                )
+
+        tensors = []
+        for _ in range(tensor_count):
+            tname = read_str()
+            (n_dims,) = unpack("<I")
+            if not 1 <= n_dims <= 4:
+                raise RuntimeError(f"{path.name}: invalid rank {n_dims} on tensor {tname!r}")
+            dims = unpack(f"<{n_dims}Q")
+            ttype, offset = unpack("<IQ")
+            tensors.append((offset, tname, dims, ttype))
+
+        data_offset = (pos + alignment - 1) // alignment * alignment
+        cursor = data_offset
+        for offset, tname, dims, ttype in sorted(tensors, key=lambda item: item[0]):
+            if any(d <= 0 for d in dims):
+                raise RuntimeError(f"{path.name}: non-positive dimension on tensor {tname!r}")
+            if ttype not in GGML_TYPE_SIZES:
+                raise RuntimeError(f"{path.name}: unsupported GGML tensor type {ttype} on {tname!r}")
+            block_size, type_size = GGML_TYPE_SIZES[ttype]
+            if dims[0] % block_size != 0:
+                raise RuntimeError(f"{path.name}: tensor {tname!r} dim0={dims[0]} not divisible by {block_size}")
+            if data_offset + offset != cursor:
+                raise RuntimeError(f"{path.name}: tensor {tname!r} gap, overlap, or misalignment at {offset}")
+            nbytes = (dims[0] // block_size) * type_size * math.prod(dims[1:])
+            cursor += (nbytes + alignment - 1) // alignment * alignment
+
+        if cursor != file_size:
+            raise RuntimeError(
+                f"{path.name}: byte boundary mismatch (tensors end at {cursor}, file size is {file_size})"
+            )
+
+        if expected_sha256 is not None:
+            file.seek(0)
+            if drop_page_cache and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                hasher = hashlib.sha256()
+                chunk_bytes = 32 << 20
+                offset = 0
+                while buf := file.read(chunk_bytes):
+                    hasher.update(buf)
+                    os.posix_fadvise(fd, offset, len(buf), os.POSIX_FADV_DONTNEED)
+                    offset += len(buf)
+                digest = hasher.hexdigest()
+            else:
+                digest = hashlib.file_digest(file, "sha256").hexdigest()
+            if digest != expected_sha256:
+                raise RuntimeError(f"{path.name}: SHA-256 digest mismatch ({digest} != {expected_sha256})")
+        if drop_page_cache and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+
+        stat1 = os.fstat(fd)
+        if (stat1.st_dev, stat1.st_ino, stat1.st_size, stat1.st_mtime_ns) != (
+            stat0.st_dev, stat0.st_ino, stat0.st_size, stat0.st_mtime_ns
+        ):
+            raise RuntimeError(f"{path.name}: file changed during verification")
 
 
 def download(url, digest, path):
@@ -48,9 +326,42 @@ def unpack_release(url, digest, root, destination):
         (Path(temp) / root).rename(destination)
 
 
-def build_engine(cache):
+def select_cpu_backend_lib(bindir: Path) -> str:
+    """Select the highest-scoring CPU SIMD backend plugin supported by the current host."""
+    probe = (
+        "import ctypes, pathlib, sys\n"
+        "b = pathlib.Path(sys.argv[1])\n"
+        "ctypes.CDLL(str(b / 'libggml-base.so'), mode=ctypes.RTLD_GLOBAL)\n"
+        "best = (0, 'libggml-cpu-x64.so')\n"
+        "for p in sorted(b.glob('libggml-cpu-*.so')):\n"
+        "    try:\n"
+        "        lib = ctypes.CDLL(str(p))\n"
+        "        fn = getattr(lib, 'ggml_backend_score', None)\n"
+        "        if fn is not None:\n"
+        "            fn.restype = ctypes.c_int\n"
+        "            sc = int(fn())\n"
+        "            if sc > best[0]:\n"
+        "                best = (sc, p.name)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "print(f'{best[0]} {best[1]}')\n"
+    )
+    env = dict(os.environ)
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(bindir), env.get("LD_LIBRARY_PATH"))))
+    res = subprocess.run([sys.executable, "-c", probe, str(bindir)], env=env, capture_output=True, text=True)
+    if res.returncode == 0:
+        parts = res.stdout.strip().split()
+        if len(parts) == 2 and parts[1].startswith("libggml-cpu-") and parts[1].endswith(".so"):
+            if (bindir / parts[1]).is_file():
+                print(f"Selected ggml CPU SIMD backend: {parts[1]} (score={parts[0]})", flush=True)
+                return parts[1]
+    return "libggml-cpu-x64.so"
+
+
+def build_engine(cache, preset_name="muse-glimmer-1.5-30b"):
+    preset = PRESETS[preset_name]
     llama = cache / LLAMA_TAG
-    bindir = llama / "build-hip" / "bin"  # Existing LLAMA_CPP plugin lookup in muse_native.py
+    bindir = llama / "build-hip" / "bin"  # LLAMA_CPP plugin lookup in muse_native.py & qwen4_native.py
     bindir.parent.mkdir(parents=True, exist_ok=True)
     source = llama / "src"
     unpack_release(
@@ -63,13 +374,14 @@ def build_engine(cache):
         "a7bb2c0a661b1ff031252f5f0ffa190ab78cc60740eb4126214fc28be6a8974a",
         f"llama.cpp-{LLAMA_TAG}", source,
     )
+    cpu_lib = select_cpu_backend_lib(bindir)
     csrc = REPO / "air_llm" / "airllm" / "csrc"
     with tempfile.TemporaryDirectory(dir=csrc) as temp:
-        output = Path(temp) / "libwayra_muse.so"
+        output = Path(temp) / preset.so_name
         subprocess.run([
             "g++", "-O3", "-march=native", "-std=c++17", "-shared", "-fPIC", "-Wall",
-            str(csrc / "wayra_muse.cpp"), f"-I{source / 'include'}", f"-I{source / 'ggml/include'}",
-            f"-L{bindir}", "-lllama", "-lggml", "-lggml-base", "-l:libggml-cpu-x64.so",
+            str(csrc / preset.c_source), f"-I{source / 'include'}", f"-I{source / 'ggml/include'}",
+            f"-L{bindir}", "-lllama", "-lggml", "-lggml-base", f"-l:{cpu_lib}",
             "-lpthread", "-Wl,-z,defs", f"-Wl,-rpath,{bindir}", "-o", str(output),
         ], check=True)
         output.replace(csrc / output.name)
@@ -118,10 +430,83 @@ def cloudflared(cache):
     return target
 
 
-def server_command(args, model):
-    return [sys.executable, "-u", "-m", "airllm.server", "--host", "127.0.0.1", "--port", str(args.port),
-            "--muse-model", str(model), "--muse-cpu-layers", str(args.cpu_layers), "--n-ctx", str(args.n_ctx),
-            "--threads", str(args.threads), "--muse-prefill-batch", "224", "--n-draft", "0"]
+def server_command(args, model, ple=None):
+    preset_name = getattr(args, "preset", "muse-glimmer-1.5-30b")
+    n_draft = getattr(args, "n_draft", None)
+    if n_draft is None:
+        n_draft = PRESETS[preset_name].default_n_draft
+    cmd = [
+        sys.executable, "-u", "-m", "airllm.server",
+        "--host", "127.0.0.1",
+        "--port", str(args.port),
+    ]
+    if preset_name == "muse-glimmer-1.5-30b":
+        cpu_layers = 6 if getattr(args, "cpu_layers", None) is None else args.cpu_layers
+        return cmd + [
+            "--muse-model", str(model),
+            "--muse-cpu-layers", str(cpu_layers),
+            "--n-ctx", str(args.n_ctx),
+            "--threads", str(args.threads),
+            "--muse-prefill-batch", "224",
+            "--n-draft", str(n_draft),
+        ]
+    if preset_name == "qwen4-35b-a3b":
+        hot_mib = 1450 if getattr(args, "hot_mib", None) is None else args.hot_mib
+        hot_adapt = 32 if getattr(args, "hot_adapt_interval", None) is None else args.hot_adapt_interval
+        qcmd = cmd + [
+            "--qwen4-trunk", str(model),
+            "--model-name", PRESETS[preset_name].model_id,
+            "--n-ctx", str(args.n_ctx),
+            "--threads", str(args.threads),
+            "--hot-mib", str(hot_mib),
+            "--hot-adapt-interval", str(hot_adapt),
+            "--n-draft", str(n_draft),
+        ]
+        if ple is not None:
+            qcmd.extend(["--qwen4-ple", str(ple)])
+        if getattr(args, "hot_counts", None) is not None:
+            qcmd.extend(["--hot-counts", str(args.hot_counts.resolve())])
+        return qcmd
+    raise ValueError(f"Unsupported preset: {preset_name!r}")
+
+
+def check_vram_budget(max_vram_mib: Optional[int]) -> int:
+    """Query device-wide GPU memory used (MiB) via nvidia-smi and enforce optional ceiling."""
+    result = subprocess.run(
+        ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+        capture_output=True, text=True, check=True,
+    )
+    values = [int(line.strip()) for line in result.stdout.splitlines() if line.strip()]
+    if not values:
+        raise RuntimeError("nvidia-smi returned no GPU memory readings")
+    used_mib = max(values)
+    if max_vram_mib is not None and used_mib > max_vram_mib:
+        raise RuntimeError(
+            f"Device GPU memory {used_mib} MiB exceeds configured --max-vram-mib {max_vram_mib} MiB"
+        )
+    return used_mib
+
+
+def poll_vram_budget(max_vram_mib: int, strikes: int = 0, max_strikes: int = 3) -> int:
+    """Monitor runtime VRAM without killing an active generation on a single transient spike or nvidia-smi hiccup."""
+    try:
+        used_mib = check_vram_budget(None)
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+        print(f"Warning: transient nvidia-smi check failed ({exc})", file=sys.stderr, flush=True)
+        return strikes
+    if used_mib > max_vram_mib:
+        strikes += 1
+        print(
+            f"Warning: GPU memory {used_mib} MiB exceeds {max_vram_mib} MiB ({strikes}/{max_strikes})",
+            file=sys.stderr, flush=True,
+        )
+        if strikes >= max_strikes:
+            raise RuntimeError(
+                f"Device GPU memory {used_mib} MiB exceeded --max-vram-mib {max_vram_mib} MiB "
+                f"for {strikes} consecutive checks"
+            )
+        return strikes
+    return 0
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -129,7 +514,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def wait_for_server(base_url, key, check_running, timeout):
+def wait_for_server(base_url, key, check_running, timeout, expected_model_id=MODEL_ID):
     url = f"{base_url}/v1/models"
     opener = urllib.request.build_opener(NoRedirect())
     deadline = time.monotonic() + timeout
@@ -150,45 +535,222 @@ def wait_for_server(base_url, key, check_running, timeout):
             request = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
             with opener.open(request, timeout=2) as response:
                 models = json.load(response).get("data", [])
-                if any(model.get("id") == MODEL_ID for model in models):
+                if any(model.get("id") == expected_model_id for model in models):
                     return
         except (OSError, ValueError):
             pass
         time.sleep(1)
-    raise TimeoutError(f"Authenticated Muse model did not become ready at {base_url}")
+    raise TimeoutError(f"Authenticated {expected_model_id} model did not become ready at {base_url}")
 
 
-def main(argv=None):
+def resolve_artifacts(args, preset: PresetSpec, cache: Path) -> Tuple[Path, Optional[Path]]:
+    models_dir = cache / "models" / preset.model_id
+    if args.model is not None:
+        trunk = args.model.resolve()
+        if not trunk.is_file():
+            raise FileNotFoundError(f"Model not found: {trunk}")
+        unpinned = bool(getattr(args, "allow_unpinned_local", False))
+        art0 = preset.artifacts[0]
+        if unpinned:
+            print(
+                f"Warning: --allow-unpinned-local set; skipping pinned SHA-256/template check for {trunk.name}",
+                file=sys.stderr, flush=True,
+            )
+            verify_gguf_file(trunk, expected_arch=art0.arch)
+        else:
+            verify_gguf_file(
+                trunk,
+                expected_size=art0.size,
+                expected_sha256=art0.sha256,
+                expected_arch=art0.arch,
+                expected_template_sha256=art0.template_sha256,
+            )
+        ple = None
+        if len(preset.artifacts) > 1:
+            if args.ple is None and "-00001-of-" not in str(trunk):
+                raise ValueError(
+                    "Cannot infer companion shard from --model filename without '-00001-of-'; pass --ple explicitly"
+                )
+            ple_path = (args.ple if args.ple is not None else Path(str(trunk).replace("-00001-of-", "-00002-of-"))).resolve()
+            if ple_path == trunk or not ple_path.is_file():
+                raise FileNotFoundError(f"Companion shard not found: {ple_path}")
+            art1 = preset.artifacts[1]
+            verify_gguf_file(
+                ple_path,
+                expected_size=None if unpinned else art1.size,
+                expected_sha256=None if unpinned else art1.sha256,
+                expected_arch=art1.arch,
+                forbid_template=(art1.template_sha256 is None),
+                drop_page_cache=(art1.template_sha256 is None),
+            )
+            ple = ple_path
+        return trunk, ple
+
+    if args.ple is not None:
+        raise ValueError("--ple requires --model")
+
+    legacy_dir = cache / "models"
+
+    def find_cached(art: ArtifactSpec) -> Optional[Path]:
+        for base_dir in (models_dir, legacy_dir):
+            cand = base_dir / art.filename
+            if cand.is_file():
+                return cand
+        return None
+
+    models_dir.mkdir(parents=True, exist_ok=True)
+    missing_bytes = sum(art.size for art in preset.artifacts if find_cached(art) is None)
+    if missing_bytes > 0:
+        free_bytes = shutil.disk_usage(models_dir).free
+        needed = missing_bytes + MIN_FREE_DISK_HEADROOM_BYTES
+        if free_bytes < needed:
+            raise RuntimeError(
+                f"Insufficient disk space in {models_dir}: {free_bytes / (1 << 30):.2f} GiB free, "
+                f"need at least {needed / (1 << 30):.2f} GiB"
+            )
+
+    resolved = []
+    for art in preset.artifacts:
+        existing = find_cached(art)
+        if existing is not None and existing.parent == legacy_dir:
+            path = existing.resolve()
+            print(f"Reusing existing cached GGUF {path}; verifying layout and SHA-256...", flush=True)
+            verify_gguf_file(
+                path,
+                expected_size=art.size,
+                expected_sha256=art.sha256,
+                expected_arch=art.arch,
+                expected_template_sha256=art.template_sha256,
+                forbid_template=(art.template_sha256 is None),
+                drop_page_cache=(art.template_sha256 is None),
+            )
+            resolved.append(path)
+            continue
+
+        from huggingface_hub import hf_hub_download
+
+        local_target = models_dir / art.filename
+        raw_path = Path(
+            hf_hub_download(
+                repo_id=preset.hf_repo,
+                revision=preset.hf_revision,
+                filename=art.filename,
+                local_dir=models_dir,
+            )
+        )
+        path = raw_path.resolve()
+        print(f"Verifying GGUF layout and SHA-256 for {path.name}...", flush=True)
+        try:
+            verify_gguf_file(
+                path,
+                expected_size=art.size,
+                expected_sha256=art.sha256,
+                expected_arch=art.arch,
+                expected_template_sha256=art.template_sha256,
+                forbid_template=(art.template_sha256 is None),
+                drop_page_cache=(art.template_sha256 is None),
+            )
+        except Exception:
+            local_target.unlink(missing_ok=True)
+            if path != local_target:
+                path.unlink(missing_ok=True)
+            raise
+        resolved.append(path)
+    return resolved[0], (resolved[1] if len(resolved) > 1 else None)
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preset", choices=tuple(PRESETS), default="muse-glimmer-1.5-30b")
     parser.add_argument("--cache", type=Path, default=Path("/content/wayra-colab"))
-    parser.add_argument("--model", type=Path, help="Use an existing publisher Q4_K GGUF")
+    parser.add_argument("--model", type=Path, help="Use an existing local primary GGUF (verified against preset SHA-256 pins)")
+    parser.add_argument("--ple", type=Path, help="Use an existing local Qwen4 PLE companion GGUF (verified against preset SHA-256 pins)")
+    parser.add_argument("--allow-unpinned-local", action="store_true",
+                        help="Allow custom local --model/--ple files without preset SHA-256 pins (requires --local-only; GGUF EOF/arch checks still run)")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--n-ctx", type=int, default=16640)
-    parser.add_argument("--cpu-layers", type=int, default=6)
+    parser.add_argument("--n-ctx", type=int, default=None)
+    parser.add_argument("--cpu-layers", type=int, default=None, help="Muse CPU layers (default: 6)")
+    parser.add_argument("--hot-mib", type=int, default=None,
+                        help="Qwen4 hot-expert VRAM budget in MiB (default: 1450)")
+    parser.add_argument("--hot-adapt-interval", type=int, default=None,
+                        help="Qwen4 hot-bank refresh interval (default: auto; 0=static, needs --hot-counts for a nonzero bank)")
+    parser.add_argument("--hot-counts", type=Path, help="Optional local Qwen4 [41, 256] .npy expert-count table")
+    parser.add_argument("--n-draft", type=int, default=None, help="Speculative draft tokens per step")
+    parser.add_argument("--max-vram-mib", type=int, default=None,
+                        help="Monitored GPU memory budget in MiB: startup check + 3-strike 5 s poll (default: 3900 for qwen4-35b-a3b)")
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--local-only", action="store_true", help="Skip public inference sharing")
     parser.add_argument("--skip-install", action="store_true", help="Reuse installed Python dependencies")
     args = parser.parse_args(argv)
-    if not (1 <= args.port <= 65535 and 1 <= args.n_ctx <= 131072 and
-            1 <= args.cpu_layers <= 52 and 1 <= args.threads <= 64):
-        parser.error("port, context, CPU layers or thread count out of range")
+    preset = PRESETS[args.preset]
+    if args.n_ctx is None:
+        args.n_ctx = preset.default_n_ctx
+    if args.n_draft is None:
+        args.n_draft = preset.default_n_draft
+    if args.max_vram_mib is None:
+        args.max_vram_mib = preset.default_max_vram_mib
+    if not (1 <= args.port <= 65535 and 1 <= args.n_ctx <= preset.max_n_ctx and
+            1 <= args.threads <= 64 and 0 <= args.n_draft <= preset.max_n_draft):
+        parser.error("port, context, draft tokens or thread count out of range for selected preset")
+    if args.preset == "muse-glimmer-1.5-30b":
+        if any(x is not None for x in (args.hot_mib, args.hot_adapt_interval, args.hot_counts, args.ple)):
+            parser.error("Qwen4 hot-bank and PLE options require --preset qwen4-35b-a3b")
+        if args.cpu_layers is None:
+            args.cpu_layers = 6
+        if not (1 <= args.cpu_layers <= 52):
+            parser.error("Muse --cpu-layers must be 1..52")
+    elif args.preset == "qwen4-35b-a3b":
+        if args.cpu_layers is not None:
+            parser.error("--cpu-layers is only valid with --preset muse-glimmer-1.5-30b")
+        if args.hot_mib is None:
+            args.hot_mib = 1450
+        if args.hot_counts is not None and not args.hot_counts.is_file():
+            parser.error("Qwen4 --hot-counts must point to a local file")
+        if args.hot_adapt_interval is None:
+            args.hot_adapt_interval = 32 if args.hot_counts is None else 0
+        if args.hot_mib < 0 or args.hot_adapt_interval < 0:
+            parser.error("Qwen4 --hot-mib and --hot-adapt-interval must be >= 0")
+        if args.hot_mib > 0 and args.hot_counts is None and args.hot_adapt_interval == 0:
+            parser.error("A nonzero static Qwen4 hot bank requires --hot-counts; use --hot-mib 0 to disable it")
+    if args.max_vram_mib is not None and args.max_vram_mib < 512:
+        parser.error("--max-vram-mib must be >= 512")
+    if args.ple is not None and args.model is None:
+        parser.error("--ple requires --model")
+    if args.allow_unpinned_local:
+        if args.model is None:
+            parser.error("--allow-unpinned-local requires --model")
+        if not args.local_only:
+            parser.error("--allow-unpinned-local requires --local-only (public Quick Tunnel requires pinned SHA-256 artifacts)")
+    return args
+
+
+def log_repo_revision() -> None:
+    if (REPO / ".git").exists():
+        res = subprocess.run(
+            ["git", "-C", str(REPO), "rev-parse", "HEAD"],
+            capture_output=True, text=True,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            print(f"WayraLLM checkout: {res.stdout.strip()}", flush=True)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    preset = PRESETS[args.preset]
     if platform.system() != "Linux" or platform.machine() != "x86_64" or not shutil.which("nvidia-smi"):
-        parser.error("This launcher requires a Linux x86-64 NVIDIA GPU runtime (Colab T4)")
+        raise SystemExit("error: This launcher requires a Linux x86-64 NVIDIA GPU runtime (Colab T4)")
+    log_repo_revision()
     subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], check=True)
+    if args.max_vram_mib is not None:
+        check_vram_budget(args.max_vram_mib)
     if not args.skip_install:
         subprocess.run([sys.executable, "-m", "pip", "install", "-e", str(REPO / "air_llm"), "jinja2"], check=True)
     args.cache.mkdir(parents=True, exist_ok=True)
     cache = args.cache.resolve()
     key = os.environ.get("WAYRA_API_KEY") or secrets.token_urlsafe(32)
-    llama, bindir = build_engine(cache)
+    llama, bindir = build_engine(cache, args.preset)
     env = server_env(llama, bindir, cache, key)
-    model = args.model
-    if model is None:
-        from huggingface_hub import hf_hub_download
-        model = Path(hf_hub_download(repo_id=HF_REPO, revision=HF_REVISION, filename=MODEL_FILE,
-                                     local_dir=cache / "models"))
-    if not model.is_file():
-        parser.error(f"Model not found: {model}")
+    model, ple = resolve_artifacts(args, preset, cache)
     from airllm.tunnel import CloudflareTunnel, stop_process
 
     def interrupt(*_):
@@ -196,25 +758,34 @@ def main(argv=None):
 
     signal.signal(signal.SIGTERM, interrupt)
     tunnel = None
-    with subprocess.Popen(server_command(args, model.resolve()), env=env) as server:
+    with subprocess.Popen(server_command(args, model, ple), env=env) as server:
         def check_server():
             if (code := server.poll()) is not None:
                 raise RuntimeError(f"WayraLLM inference server exited with status {code}")
 
         try:
             base = f"http://127.0.0.1:{args.port}"
-            wait_for_server(base, key, check_server, timeout=600)
+            wait_for_server(base, key, check_server, timeout=600, expected_model_id=preset.model_id)
+            used_mib = check_vram_budget(args.max_vram_mib)
+            print(f"GPU memory after model load: {used_mib} MiB" + (
+                f" (budget <= {args.max_vram_mib} MiB)" if args.max_vram_mib is not None else ""
+            ), flush=True)
             if not args.local_only:
                 tunnel = CloudflareTunnel(cloudflared(cache), args.port)
                 base = tunnel.start()
-                wait_for_server(base, key, tunnel.check_running, timeout=60)
-            print(f"WayraLLM inference: {base}/v1", flush=True)
+                wait_for_server(base, key, tunnel.check_running, timeout=60, expected_model_id=preset.model_id)
+            print(f"WayraLLM inference ({preset.model_id}): {base}/v1", flush=True)
             if not os.environ.get("WAYRA_API_KEY"):
                 print(f"Private Bearer key (do not share this output): {key}", flush=True)
+            ticks = 0
+            vram_strikes = 0
             while True:
                 check_server()
                 if tunnel:
                     tunnel.check_running()
+                ticks += 1
+                if args.max_vram_mib is not None and ticks % 5 == 0:
+                    vram_strikes = poll_vram_budget(args.max_vram_mib, vram_strikes)
                 time.sleep(1)
         except KeyboardInterrupt:
             return 0

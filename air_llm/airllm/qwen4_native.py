@@ -4,6 +4,7 @@ One sequence, text tokens only, greedy decoding, at most 2048 positions. The tru
 """
 import codecs
 import ctypes as C
+import os
 from pathlib import Path
 import queue
 import threading
@@ -11,7 +12,14 @@ import threading
 import numpy as np
 
 _LIB = Path(__file__).resolve().parent / "csrc" / "libwayra_qwen4.so"
-_PLUGINS = "/sandbox/llama.cpp/build-hip/bin"
+
+
+def _default_plugins() -> str:
+    if explicit := os.environ.get("WAYRA_GGML_PLUGINS"):
+        return explicit
+    return str(Path(os.environ.get("LLAMA_CPP", "/sandbox/llama.cpp")) / "build-hip/bin")
+
+
 N_VOCAB, N_BLOCKS, N_EXPERTS, MAX_BATCH, MAX_ROWS = 248320, 41, 256, 32, 4
 _STATS = ("prefill_s", "decode_s", "steps", "drafted", "accepted", "trunk_s", "mtp_s", "cpu_moe_s", "gpu_wait_s",
           "expert_calls", "hot_calls", "hot_experts", "hot_bytes", "hot_swaps", "hot_upload_s")
@@ -138,9 +146,10 @@ class WayraQwen4:
 
     def __init__(self, trunk, ple=None, *, n_ctx=2048, threads=6, hot_mib=0, hot_counts=None,
                  hot_adapt_interval=0, hot_adapt_max_swaps=24, hot_adapt_decay=0.82, hot_adapt_min_gain=1.5,
-                 plugins=_PLUGINS):
+                 plugins=None):
         trunk = str(trunk)
         ple = str(ple or trunk.replace("-00001-of-", "-00002-of-"))
+        plugins = _default_plugins() if plugins is None else str(plugins)
         self.trunk = trunk
         self.n_ctx = int(n_ctx)
         self.lib, self.handle = _load(), None

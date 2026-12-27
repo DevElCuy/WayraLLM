@@ -28,7 +28,11 @@ class CloudflareTunnel:
         if self.process is not None:
             raise RuntimeError("Tunnel already started")
         process = subprocess.Popen(
-            [str(self.executable), "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{self.port}"],
+            [
+                str(self.executable), "tunnel", "--no-autoupdate",
+                "--url", f"http://127.0.0.1:{self.port}",
+                "--protocol", "http2",
+            ],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
         )
         self.process = process

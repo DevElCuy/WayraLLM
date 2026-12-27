@@ -114,6 +114,7 @@ def _extract_content(raw_content: Any) -> str:
 class Qwen4ChatBackend:
     """Bridges `WayraQwen4` + `Qwen4Tokenizer` to OpenAI `/v1/chat/completions`."""
 
+    model_name = "qwen4-35b-a3b"
     VALID_ROLES = frozenset({"system", "user", "assistant", "tool"})
 
     def __init__(
@@ -142,6 +143,11 @@ class Qwen4ChatBackend:
         self.n_ctx = int(getattr(engine, "n_ctx", 2048))
         self.eog_ids: Tuple[int, ...] = tuple(getattr(tokenizer, "eog_ids", ()))
         self._eog_set = frozenset(self.eog_ids)
+        self._closed = False
+
+    @property
+    def available(self) -> bool:
+        return not self._closed
 
     @classmethod
     def from_gguf(
@@ -153,16 +159,20 @@ class Qwen4ChatBackend:
         threads: int = 6,
         hot_mib: int = 0,
         hot_counts: Any = None,
-        hot_adapt_interval: int = 0,
+        hot_adapt_interval: Optional[int] = None,
         n_draft: int = 1,
     ) -> "Qwen4ChatBackend":
         from .qwen4_native import Qwen4Tokenizer, WayraQwen4
 
         if isinstance(hot_counts, (str, Path)):
-            hot_counts = np.load(str(hot_counts))
-        # When hot_mib > 0 is requested without a static count table, default to online adaptation.
+            hot_counts = np.load(str(hot_counts), allow_pickle=False)
+        # None = auto (32 steps when hot_mib > 0 without static counts, else 0); explicit 0 stays static.
+        if hot_adapt_interval is None:
+            hot_adapt_interval = 32 if (hot_mib > 0 and hot_counts is None) else 0
+        elif hot_adapt_interval < 0:
+            raise ValueError("hot_adapt_interval must be >= 0")
         if hot_mib > 0 and hot_counts is None and hot_adapt_interval == 0:
-            hot_adapt_interval = 32
+            raise ValueError("A nonzero static Qwen4 hot bank requires --hot-counts")
         tok = Qwen4Tokenizer(trunk)
         try:
             eng = WayraQwen4(
@@ -234,15 +244,24 @@ class Qwen4ChatBackend:
                 )
                 tok_iter = iter(tok_ids)
 
-            for tid in tok_iter:
-                if tid in self._eog_set:
-                    hit_eog = True
-                    break
-                session.completion_tokens += 1
-                raw = self.tokenizer.token_bytes(tid, special=self.render_special)
-                piece = decoder.decode(raw, final=False)
-                if piece:
-                    yield piece
+            try:
+                for tid in tok_iter:
+                    if session.on_progress is not None:
+                        session.on_progress()
+                    if tid in self._eog_set:
+                        hit_eog = True
+                        break
+                    session.completion_tokens += 1
+                    raw = self.tokenizer.token_bytes(tid, special=self.render_special)
+                    piece = decoder.decode(raw, final=False)
+                    if piece:
+                        yield piece
+                    if session.completion_tokens >= budget:
+                        break
+            finally:
+                close_iter = getattr(tok_iter, "close", None)
+                if close_iter is not None:
+                    close_iter()
 
             tail = decoder.decode(b"", final=True)
             if tail:
@@ -255,10 +274,14 @@ class Qwen4ChatBackend:
         return session
 
     def close(self):
-        if getattr(self, "_owns_engine", False) and hasattr(self.engine, "close"):
-            self.engine.close()
-        if getattr(self, "_owns_tokenizer", False) and hasattr(self.tokenizer, "close"):
-            self.tokenizer.close()
+        with self._infer_lock:
+            self._closed = True
+            if getattr(self, "_owns_engine", False) and hasattr(self.engine, "close"):
+                self.engine.close()
+                self._owns_engine = False
+            if getattr(self, "_owns_tokenizer", False) and hasattr(self.tokenizer, "close"):
+                self.tokenizer.close()
+                self._owns_tokenizer = False
 
 
 def _log_muse_stats(tokens, stats, prompt_tokens):
@@ -481,7 +504,7 @@ class WayraOpenAIHandler(BaseHTTPRequestHandler):
 
     def _available(self):
         backend = self.model_instance
-        return backend is not None and (not isinstance(backend, MuseChatBackend) or backend.available)
+        return backend is not None and bool(getattr(backend, "available", True))
 
     def _inference_error(self):
         # Request validation has finished. Never expose backend exceptions
@@ -702,12 +725,18 @@ class WayraOpenAIHandler(BaseHTTPRequestHandler):
         self._write_cors_headers()
         self.end_headers()
 
+        write_lock = threading.Lock()
+        last_ping = time.monotonic()
+
         def write(data):
-            try:
-                self.wfile.write(data)
-                self.wfile.flush()
-            except OSError as exc:
-                raise _ClientDisconnected from exc
+            nonlocal last_ping
+            with write_lock:
+                try:
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                    last_ping = time.monotonic()
+                except OSError as exc:
+                    raise _ClientDisconnected from exc
 
         def event(payload):
             write(f"data: {json.dumps(payload)}\n\n".encode())
@@ -721,24 +750,36 @@ class WayraOpenAIHandler(BaseHTTPRequestHandler):
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
             })
 
-        # A hidden-only span may not yield any text. SSE comments let us
-        # detect disconnects without serializing private content or token IDs.
-        last_ping = time.monotonic()
-
+        # A hidden-only span or cold-disk prefill may not yield any text for
+        # tens of seconds. Periodic SSE comments keep reverse proxies (such as
+        # Cloudflare Quick Tunnels) alive and detect disconnects early.
         def progress():
-            nonlocal last_ping
             self._check_stopping()
-            now = time.monotonic()
-            if now - last_ping >= 5:
+            if time.monotonic() - last_ping >= 5:
                 write(b": keep-alive\n\n")
-                last_ping = now
+
+        ping_stop = threading.Event()
+        ping_disconnected = threading.Event()
+
+        def prefill_keepalive():
+            while not ping_stop.wait(15.0):
+                if time.monotonic() - last_ping >= 14.0:
+                    try:
+                        write(b": keep-alive\n\n")
+                    except _ClientDisconnected:
+                        ping_disconnected.set()
+                        return
 
         try:
             chunk({"role": "assistant"})
             if isinstance(session, ChatStreamSession):
                 session.on_progress = progress
+            ping_thread = threading.Thread(target=prefill_keepalive, daemon=True)
+            ping_thread.start()
             try:
                 self._consume(session, lambda piece: chunk({"content": piece}))
+                if ping_disconnected.is_set():
+                    raise _ClientDisconnected
             except _ClientDisconnected:
                 raise
             except Exception:
@@ -748,6 +789,9 @@ class WayraOpenAIHandler(BaseHTTPRequestHandler):
                 event({"error": {"message": message, "type": "server_error", "code": code}})
             else:
                 chunk({}, session.finish_reason)
+            finally:
+                ping_stop.set()
+                ping_thread.join(timeout=1.0)
             write(b"data: [DONE]\n\n")
         except _ClientDisconnected:
             self.close_connection = True
@@ -876,8 +920,8 @@ def _main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--hot-adapt-interval",
         type=int,
-        default=0,
-        help="Decode steps between online GPU hot-expert bank refreshes (0=static, e.g. 32 for long answers)",
+        default=None,
+        help="Decode steps between online GPU hot-expert bank refreshes (0=static; default: 32 when --hot-mib > 0 without --hot-counts, else 0)",
     )
     parser.add_argument("--n-draft", type=int,
                         help="Qwen4 MTP 0..3 (default 1); Muse DFlash-2 0..15 (default 15 adaptive, 3 fixed)")
@@ -887,7 +931,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
     if args.muse_model is not None:
         if args.n_draft is not None and not 0 <= args.n_draft <= 15:
             parser.error("Muse --n-draft must be 0..15")
-        if args.qwen4_ple or args.hot_mib or args.hot_counts or args.hot_adapt_interval:
+        if args.qwen4_ple or args.hot_mib or args.hot_counts or args.hot_adapt_interval is not None:
             parser.error("Qwen4 expert options cannot be used with Muse")
         if args.muse_drafter == "":
             parser.error("--muse-drafter requires a non-empty path")
@@ -920,14 +964,19 @@ def _main(argv: Optional[List[str]] = None) -> int:
                 or args.muse_saved_chats_disk_gb is not None or args.muse_saved_chats_ram_gb is not None
                 or args.muse_saved_chats_days is not None or args.muse_saved_chats_block is not None):
             parser.error("Muse options require --muse-model")
+        if not 1 <= args.n_ctx <= 2048:
+            parser.error("Qwen4 --n-ctx must be 1..2048")
+        if args.n_draft is not None and not 0 <= args.n_draft <= 3:
+            parser.error("Qwen4 --n-draft must be 0..3")
+        if args.hot_mib < 0 or (args.hot_adapt_interval is not None and args.hot_adapt_interval < 0):
+            parser.error("Qwen4 --hot-mib and --hot-adapt-interval must be >= 0")
         backend = Qwen4ChatBackend.from_gguf(
             args.qwen4_trunk, ple=args.qwen4_ple, n_ctx=args.n_ctx, threads=args.threads or 6,
             hot_mib=args.hot_mib, hot_counts=args.hot_counts, hot_adapt_interval=args.hot_adapt_interval,
             n_draft=1 if args.n_draft is None else args.n_draft,
         )
     try:
-        if args.muse_saved_chats:               # finish writing on a plain kill or a container stop
-            signal.signal(signal.SIGTERM, _stop)
+        signal.signal(signal.SIGTERM, _stop)
         run_server(
             port=args.port,
             host=args.host,
