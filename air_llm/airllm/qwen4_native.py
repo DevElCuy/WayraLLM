@@ -4,20 +4,16 @@ One sequence, text tokens only, greedy decoding, at most 2048 positions. The tru
 """
 import codecs
 import ctypes as C
-import os
 from pathlib import Path
 import queue
 import threading
 
 import numpy as np
 
+from ._native_runtime import default_plugins as _default_plugins, shim_path
+
 _LIB = Path(__file__).resolve().parent / "csrc" / "libwayra_qwen4.so"
 
-
-def _default_plugins() -> str:
-    if explicit := os.environ.get("WAYRA_GGML_PLUGINS"):
-        return explicit
-    return str(Path(os.environ.get("LLAMA_CPP", "/sandbox/llama.cpp")) / "build-hip/bin")
 
 
 N_VOCAB, N_BLOCKS, N_EXPERTS, MAX_BATCH, MAX_ROWS = 248320, 41, 256, 32, 4
@@ -27,7 +23,7 @@ _TOKEN_CB = C.CFUNCTYPE(C.c_int, C.c_int32, C.c_void_p)
 
 
 def _load():
-    lib = C.CDLL(str(_LIB))
+    lib = C.CDLL(str(shim_path(_LIB)))
     i32, i64, f32, f64 = (C.POINTER(t) for t in (C.c_int32, C.c_int64, C.c_float, C.c_double))
     for name, res, args in (
         ("wq4_error", C.c_char_p, []),

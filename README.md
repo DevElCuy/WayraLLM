@@ -38,6 +38,7 @@ No installation. Each notebook starts a model on a T4 GPU runtime and gives you 
 | :--- | :--- |
 | Muse Glimmer 1.5 30B | [Open in Colab](https://colab.research.google.com/github/DevElCuy/WayraLLM/blob/main/examples/WayraLLM_Colab_1Click_Playbook.ipynb) |
 | Qwen4-35B-A3B, within 3.9 GiB of GPU memory | [Open in Colab](https://colab.research.google.com/github/DevElCuy/WayraLLM/blob/main/examples/WayraLLM_Qwen4_35B_A3B_Colab_1Click_Playbook.ipynb) |
+| Ternary Bonsai 2.5 27B, within 3.9 GiB of GPU memory | [Open in Colab](https://colab.research.google.com/github/DevElCuy/WayraLLM/blob/main/examples/WayraLLM_Ternary_Bonsai_2_5_27B_Colab_1Click_Playbook.ipynb) |
 
 Keep the notebook output private: it contains your API key. Settings and measured speeds: [Colab guide](https://github.com/DevElCuy/WayraLLM/blob/main/docs/colab.md).
 
@@ -96,6 +97,7 @@ The package is still called `airllm` for compatibility. `pip install airllm` ins
 | :--- | :--- | :--- |
 | Muse Glimmer 1.5 30B | Native engine, local and Colab | Main focus |
 | Qwen4-35B-A3B | Native engine, local and Colab | Supported |
+| [Ternary Bonsai 2.5 27B](https://github.com/DevElCuy/WayraLLM/wiki/Benchmarks-Ternary-Bonsai-2.5-27B) | Native engine (`libwayra_bonsai.so`), local CPU/GPU and Colab | Experimental |
 | OLMoE-1B-7B, Phi-3.5-MoE | [Expert slots](https://github.com/DevElCuy/WayraLLM/blob/main/docs/expert-slots.md) | Experimental |
 | Llama, Qwen, DeepSeek, Mistral, Gemma, Kimi and others | [Layer streaming](https://github.com/DevElCuy/WayraLLM/blob/main/docs/layer-streaming.md#supported-models) | Inherited from AirLLM |
 

@@ -4,6 +4,7 @@ import ctypes as C
 import os
 from datetime import date
 
+from ._native_runtime import shim_path
 from .muse_native import N_VOCAB, _LIB
 
 
@@ -13,7 +14,7 @@ class MuseTokenizer:
     def __init__(self, path):
         from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-        self.lib = lib = C.CDLL(str(_LIB))
+        self.lib = lib = C.CDLL(str(shim_path(_LIB)))
         ptr, string, integer, boolean = C.c_void_p, C.c_char_p, C.c_int32, C.c_bool
         for name, result, args in (
             ('wmg_vocab_open', ptr, [string]),

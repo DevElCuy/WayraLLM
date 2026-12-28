@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Serve Muse Glimmer 1.5 30B or Qwen4-35B-A3B with WayraLLM on a Colab T4 runtime."""
+"""Serve Muse Glimmer 1.5 30B, Qwen4-35B-A3B, or Ternary Bonsai 2.5 27B with WayraLLM on a Colab T4 runtime."""
 import argparse
 from dataclasses import dataclass
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -28,6 +29,33 @@ HF_REPO = "meta-models/Muse-Glimmer-1.5-30B-GGUF"
 HF_REVISION = "916bf4e6737f6e99751310a7d4c569f21da516aa"
 LLAMA_TAG = "b13040"
 LLAMA_URL = "https://github.com/ggml-org/llama.cpp"
+# Pinned llama.cpp runtime releases: (bin_url, bin_sha256, bin_root, src_url, src_sha256, src_root)
+LLAMA_RELEASES: Dict[str, Tuple[str, str, str, str, str, str]] = {
+    "b13040": (
+        f"{LLAMA_URL}/releases/download/b13040/llama-b13040-bin-ubuntu-cuda-12.8-x64.tar.gz",
+        "21086122ce6b4be76d865ca3f2065ba072afefcbe285d27dd669b1a5b825dbca",
+        "llama-b13040",
+        f"{LLAMA_URL}/archive/refs/tags/b13040.tar.gz",
+        "a7bb2c0a661b1ff031252f5f0ffa190ab78cc60740eb4126214fc28be6a8974a",
+        "llama.cpp-b13040",
+    ),
+    "b13729": (
+        f"{LLAMA_URL}/releases/download/b13729/llama-b13729-bin-ubuntu-cuda-12.8-x64.tar.gz",
+        "9051915e45dde7258272131c896548670a91446954d74317fa64336bec9398f5",
+        "llama-b13729",
+        f"{LLAMA_URL}/archive/refs/tags/b13729.tar.gz",
+        "2d3a11b872437100111b2fbd6c7e95aa121bd903a0a91c85dd62c7b2dd62051d",
+        "llama.cpp-b13729",
+    ),
+    "prism-b12397-30256a2": (
+        "https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12397-30256a2/llama-prism-b12397-30256a2-bin-linux-cuda-12.8-x64.tar.gz",
+        "e93cd5df3da6f78ef2d00015a38fe781baf3156424a3d34032ee3e5612412da5",
+        "llama-prism-b12397-30256a2",
+        "https://github.com/PrismML-Eng/llama.cpp/archive/refs/tags/prism-b12397-30256a2.tar.gz",
+        "f6931b755fa70a0510266bcf0b3c714636b40ab2f12254d992c93bc1f0b9ac65",
+        "llama.cpp-prism-b12397-30256a2",
+    ),
+}
 CLOUDFLARED_TAG = "2026.12.2"
 CLOUDFLARED_SHA256 = "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2"
 MAX_GGUF_HEADER_BYTES = 32 << 20
@@ -97,6 +125,15 @@ class PresetSpec:
     max_n_draft: int
     default_max_vram_mib: Optional[int]
     artifacts: Tuple[ArtifactSpec, ...]
+    extra_c_sources: Tuple[str, ...] = ()
+    default_cpu_layers: int = 0
+    default_gpu_layers: int = -1
+    default_moe_cache_mib: int = 0
+    default_cpu_moe: bool = True
+    default_ubatch: int = 128
+    default_kv_q8: bool = True
+    default_copy_spans: bool = True
+    llama_tag: str = LLAMA_TAG
 
 
 PRESETS: Dict[str, PresetSpec] = {
@@ -148,6 +185,31 @@ PRESETS: Dict[str, PresetSpec] = {
                 template_sha256=None,
             ),
         ),
+    ),
+    "ternary-bonsai-2.5-27b": PresetSpec(
+        model_id="ternary-bonsai-2.5-27b",
+        hf_repo="prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+        hf_revision="28a7093cc25bc151cc2b284c5570f12ce343fdcf",
+        c_source="wayra_bonsai.cpp",
+        extra_c_sources=("bonsai_ptq1_simd.cpp", "bonsai_cpu_layers.cpp", "bonsai_gpu_backend.cpp"),
+        so_name="libwayra_bonsai.so",
+        default_n_ctx=2048,
+        max_n_ctx=32768,
+        default_n_draft=5,
+        max_n_draft=9,
+        default_max_vram_mib=3900,
+        artifacts=(
+            ArtifactSpec(
+                filename="Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+                size=6232818944,
+                sha256="e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431",
+                arch="qwen35",
+                template_sha256="c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+            ),
+        ),
+        default_cpu_layers=33,
+        default_copy_spans=True,
+        llama_tag="prism-b12397-30256a2",
     ),
 }
 
@@ -316,14 +378,19 @@ def download(url, digest, path):
 
 
 def unpack_release(url, digest, root, destination):
-    if destination.is_dir():
-        return
+    # Only called under a private per-launch runtime. A digest marker beside
+    # executable files cannot authenticate a previously extracted directory.
+    if destination.exists() or destination.is_symlink():
+        raise RuntimeError(f"Archive destination is not fresh: {destination}")
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
         path = Path(temp) / "archive.tar.gz"
         download(url, digest, path)
         with tarfile.open(path) as archive:
             archive.extractall(temp, filter="data")
-        (Path(temp) / root).rename(destination)
+        extracted = Path(temp) / root
+        if extracted.is_symlink() or not extracted.is_dir():
+            raise RuntimeError(f"Archive did not contain expected directory {root}")
+        extracted.rename(destination)
 
 
 def select_cpu_backend_lib(bindir: Path) -> str:
@@ -358,38 +425,43 @@ def select_cpu_backend_lib(bindir: Path) -> str:
     return "libggml-cpu-x64.so"
 
 
-def build_engine(cache, preset_name="muse-glimmer-1.5-30b"):
+def build_engine(cache, preset_name="muse-glimmer-1.5-30b", *, engine_dir=None):
     preset = PRESETS[preset_name]
-    llama = cache / LLAMA_TAG
-    bindir = llama / "build-hip" / "bin"  # LLAMA_CPP plugin lookup in muse_native.py & qwen4_native.py
+    tag = preset.llama_tag
+    bin_url, bin_sha256, bin_root, src_url, src_sha256, src_root = LLAMA_RELEASES[tag]
+    llama = cache / tag
+    bindir = llama / "build-hip" / "bin"  # LLAMA_CPP plugin lookup in muse_native.py, qwen4_native.py & llama_native.py
     bindir.parent.mkdir(parents=True, exist_ok=True)
     source = llama / "src"
-    unpack_release(
-        f"{LLAMA_URL}/releases/download/{LLAMA_TAG}/llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz",
-        "21086122ce6b4be76d865ca3f2065ba072afefcbe285d27dd669b1a5b825dbca",
-        f"llama-{LLAMA_TAG}", bindir,
-    )
-    unpack_release(
-        f"{LLAMA_URL}/archive/refs/tags/{LLAMA_TAG}.tar.gz",
-        "a7bb2c0a661b1ff031252f5f0ffa190ab78cc60740eb4126214fc28be6a8974a",
-        f"llama.cpp-{LLAMA_TAG}", source,
-    )
-    cpu_lib = select_cpu_backend_lib(bindir)
+    unpack_release(bin_url, bin_sha256, bin_root, bindir)
+    unpack_release(src_url, src_sha256, src_root, source)
     csrc = REPO / "air_llm" / "airllm" / "csrc"
-    with tempfile.TemporaryDirectory(dir=csrc) as temp:
+    engine_dir = csrc if engine_dir is None else engine_dir
+    sources = [str(csrc / src) for src in (preset.c_source, *preset.extra_c_sources)]
+    link_libs = ["-lllama", "-lggml", "-lggml-base"]
+    if preset.so_name != "libwayra_bonsai.so":
+        cpu_lib = select_cpu_backend_lib(bindir)
+        link_libs.append(f"-l:{cpu_lib}")
+    with tempfile.TemporaryDirectory(dir=engine_dir) as temp:
         output = Path(temp) / preset.so_name
         subprocess.run([
             "g++", "-O3", "-march=native", "-std=c++17", "-shared", "-fPIC", "-Wall",
-            str(csrc / preset.c_source), f"-I{source / 'include'}", f"-I{source / 'ggml/include'}",
-            f"-L{bindir}", "-lllama", "-lggml", "-lggml-base", f"-l:{cpu_lib}",
-            "-lpthread", "-Wl,-z,defs", f"-Wl,-rpath,{bindir}", "-o", str(output),
+            *sources, f"-I{source / 'include'}", f"-I{source / 'ggml/include'}",
+            f"-L{bindir}", *link_libs,
+            "-lpthread", "-ldl", "-Wl,-z,defs", f"-Wl,-rpath,{bindir}", "-o", str(output),
         ], check=True)
-        output.replace(csrc / output.name)
+        output.replace(engine_dir / output.name)
     return llama, bindir
 
 
-def server_env(llama, bindir, cache, key):
-    env = dict(os.environ, LLAMA_CPP=str(llama), WAYRA_API_KEY=key)
+def server_env(llama, bindir, cache, key, *, preset_name=None, engine_dir=None):
+    env = dict(os.environ, LLAMA_CPP=str(llama), WAYRA_API_KEY=key, WAYRA_GGML_PLUGINS=str(bindir))
+    if engine_dir is not None:
+        env["WAYRA_NATIVE_ENGINE_DIR"] = str(engine_dir)
+    preset = PRESETS.get(preset_name) if preset_name else None
+    if preset is not None and preset.so_name == "libwayra_llama.so":
+        # ggml_backend_sched reads this lazily; keep it scoped to libwayra_llama.so presets only.
+        env.setdefault("GGML_OP_OFFLOAD_MIN_BATCH", "1")
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(REPO / "air_llm"), env.get("PYTHONPATH"))))
     paths = [str(bindir), *filter(None, env.get("LD_LIBRARY_PATH", "").split(os.pathsep))]
     cuda_plugin = bindir / "libggml-cuda.so"
@@ -417,16 +489,15 @@ def server_env(llama, bindir, cache, key):
 
 
 def cloudflared(cache):
-    if found := shutil.which("cloudflared"):
-        return Path(found)
     target = cache / f"cloudflared-{CLOUDFLARED_TAG}"
-    if not target.is_file():
-        url = f"https://github.com/cloudflare/cloudflared/releases/download/{CLOUDFLARED_TAG}/cloudflared-linux-amd64"
-        with tempfile.TemporaryDirectory(dir=cache) as temp:
-            binary = Path(temp) / "cloudflared"
-            download(url, CLOUDFLARED_SHA256, binary)
-            binary.chmod(0o755)
-            binary.rename(target)
+    if target.exists() or target.is_symlink():
+        raise RuntimeError(f"Cloudflare binary destination is not fresh: {target}")
+    url = f"https://github.com/cloudflare/cloudflared/releases/download/{CLOUDFLARED_TAG}/cloudflared-linux-amd64"
+    with tempfile.TemporaryDirectory(dir=cache) as temp:
+        binary = Path(temp) / "cloudflared"
+        download(url, CLOUDFLARED_SHA256, binary)
+        binary.chmod(0o755)
+        binary.rename(target)
     return target
 
 
@@ -467,6 +538,57 @@ def server_command(args, model, ple=None):
         if getattr(args, "hot_counts", None) is not None:
             qcmd.extend(["--hot-counts", str(args.hot_counts.resolve())])
         return qcmd
+    preset = PRESETS.get(preset_name)
+    if preset is not None and preset.so_name == "libwayra_bonsai.so":
+        cpu_layers = preset.default_cpu_layers if getattr(args, "cpu_layers", None) is None else args.cpu_layers
+        max_vram_mib = preset.default_max_vram_mib if getattr(args, "max_vram_mib", None) is None else args.max_vram_mib
+        copy_spans = preset.default_copy_spans if getattr(args, "copy_spans", None) is None else args.copy_spans
+        reuse = True if getattr(args, "reuse_cache", None) is None else args.reuse_cache
+        use_mtp = (n_draft > 0)
+        bcmd = cmd + [
+            "--bonsai-model", str(model),
+            "--model-name", preset.model_id,
+            "--n-ctx", str(args.n_ctx),
+            "--threads", str(args.threads),
+            "--n-draft", str(n_draft),
+            "--bonsai-cpu-layers", str(cpu_layers),
+            "--bonsai-mtp" if use_mtp else "--no-bonsai-mtp",
+            "--bonsai-copy-spans" if copy_spans else "--no-bonsai-copy-spans",
+            "--bonsai-reuse-cache" if reuse else "--no-bonsai-reuse-cache",
+        ]
+        if max_vram_mib is not None:
+            bcmd.extend(["--bonsai-max-vram-mib", str(max_vram_mib)])
+        thinking = getattr(args, "thinking", None)
+        if thinking is not None:
+            bcmd.append("--bonsai-thinking" if thinking else "--no-bonsai-thinking")
+        return bcmd
+    if preset is not None and preset.so_name == "libwayra_llama.so":
+        moe_cache_mib = preset.default_moe_cache_mib if getattr(args, "moe_cache_mib", None) is None else args.moe_cache_mib
+        moe_share = 0.0 if getattr(args, "moe_cache_cpu_share", None) is None else args.moe_cache_cpu_share
+        gpu_layers = preset.default_gpu_layers if getattr(args, "gpu_layers", None) is None else args.gpu_layers
+        ubatch = preset.default_ubatch if getattr(args, "ubatch", None) is None else args.ubatch
+        kv_q8 = preset.default_kv_q8 if getattr(args, "kv_q8", None) is None else args.kv_q8
+        copy_spans = preset.default_copy_spans if getattr(args, "copy_spans", None) is None else args.copy_spans
+        reuse = True if getattr(args, "reuse_cache", None) is None else args.reuse_cache
+        lcmd = cmd + [
+            "--llama-model", str(model),
+            "--model-name", preset.model_id,
+            "--n-ctx", str(args.n_ctx),
+            "--threads", str(args.threads),
+            "--n-draft", str(n_draft),
+            "--llama-ubatch", str(ubatch),
+            "--llama-gpu-layers", str(gpu_layers),
+            "--llama-cpu-moe" if preset.default_cpu_moe else "--no-llama-cpu-moe",
+            "--llama-moe-cache-mib", str(moe_cache_mib),
+            "--llama-moe-cache-cpu-share", str(moe_share),
+            "--llama-kv-q8" if kv_q8 else "--no-llama-kv-q8",
+            "--llama-copy-spans" if copy_spans else "--no-llama-copy-spans",
+            "--llama-reuse-cache" if reuse else "--no-llama-reuse-cache",
+        ]
+        thinking = getattr(args, "thinking", None)
+        if thinking is not None:
+            lcmd.append("--llama-thinking" if thinking else "--no-llama-thinking")
+        return lcmd
     raise ValueError(f"Unsupported preset: {preset_name!r}")
 
 
@@ -474,39 +596,17 @@ def check_vram_budget(max_vram_mib: Optional[int]) -> int:
     """Query device-wide GPU memory used (MiB) via nvidia-smi and enforce optional ceiling."""
     result = subprocess.run(
         ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, timeout=1.0,
     )
     values = [int(line.strip()) for line in result.stdout.splitlines() if line.strip()]
-    if not values:
-        raise RuntimeError("nvidia-smi returned no GPU memory readings")
+    if not values or any(value < 0 for value in values):
+        raise RuntimeError("nvidia-smi returned missing or invalid GPU memory readings")
     used_mib = max(values)
     if max_vram_mib is not None and used_mib > max_vram_mib:
         raise RuntimeError(
             f"Device GPU memory {used_mib} MiB exceeds configured --max-vram-mib {max_vram_mib} MiB"
         )
     return used_mib
-
-
-def poll_vram_budget(max_vram_mib: int, strikes: int = 0, max_strikes: int = 3) -> int:
-    """Monitor runtime VRAM without killing an active generation on a single transient spike or nvidia-smi hiccup."""
-    try:
-        used_mib = check_vram_budget(None)
-    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
-        print(f"Warning: transient nvidia-smi check failed ({exc})", file=sys.stderr, flush=True)
-        return strikes
-    if used_mib > max_vram_mib:
-        strikes += 1
-        print(
-            f"Warning: GPU memory {used_mib} MiB exceeds {max_vram_mib} MiB ({strikes}/{max_strikes})",
-            file=sys.stderr, flush=True,
-        )
-        if strikes >= max_strikes:
-            raise RuntimeError(
-                f"Device GPU memory {used_mib} MiB exceeded --max-vram-mib {max_vram_mib} MiB "
-                f"for {strikes} consecutive checks"
-            )
-        return strikes
-    return 0
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -669,16 +769,34 @@ def parse_args(argv=None):
                         help="Allow custom local --model/--ple files without preset SHA-256 pins (requires --local-only; GGUF EOF/arch checks still run)")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--n-ctx", type=int, default=None)
-    parser.add_argument("--cpu-layers", type=int, default=None, help="Muse CPU layers (default: 6)")
+    parser.add_argument("--cpu-layers", type=int, default=None,
+                        help="CPU/host-streamed trunk layers for Muse (default: 6) or Ternary Bonsai 2.5 (default: 33; 64 for pure CPU)")
     parser.add_argument("--hot-mib", type=int, default=None,
                         help="Qwen4 hot-expert VRAM budget in MiB (default: 1450)")
     parser.add_argument("--hot-adapt-interval", type=int, default=None,
                         help="Qwen4 hot-bank refresh interval (default: auto; 0=static, needs --hot-counts for a nonzero bank)")
     parser.add_argument("--hot-counts", type=Path, help="Optional local Qwen4 [41, 256] .npy expert-count table")
+    parser.add_argument("--moe-cache-mib", type=int, default=None,
+                        help="GPU MoE LRU expert cache budget in MiB for libllama MoE presets")
+    parser.add_argument("--moe-cache-cpu-share", type=float, default=None,
+                        help="Share [0.0..1.0] of MoE cache misses computed on CPU for libllama presets (default: 0.0)")
+    parser.add_argument("--gpu-layers", type=int, default=None,
+                        help="GPU layers to offload for libllama presets (-1=all non-overridden layers)")
+    parser.add_argument("--reuse-cache", action=argparse.BooleanOptionalAction, default=None,
+                        help="Reuse shared prompt prefix KV cache across requests (bypassed while libllama MTP is active)")
+    parser.add_argument("--thinking", action=argparse.BooleanOptionalAction, default=None,
+                        help="Enable/disable <think> block framing on thinking ChatML libllama presets (default: auto)")
+    parser.add_argument("--ubatch", type=int, default=None,
+                        help="Physical micro-batch size for libllama presets (default: 128)")
+    parser.add_argument("--kv-q8", action=argparse.BooleanOptionalAction, default=None,
+                        help="Quantize K/V cache to Q8_0 for libllama presets to maximize GPU layers (default: on)")
+    parser.add_argument("--copy-spans", action=argparse.BooleanOptionalAction, default=None,
+                        help="Enable zero-VRAM copy-span speculative drafting for libllama presets (default: on)")
     parser.add_argument("--n-draft", type=int, default=None, help="Speculative draft tokens per step")
     parser.add_argument("--max-vram-mib", type=int, default=None,
-                        help="Monitored GPU memory budget in MiB: startup check + 3-strike 5 s poll (default: 3900 for qwen4-35b-a3b)")
-    parser.add_argument("--threads", type=int, default=2)
+                        help="Sampled device VRAM budget in MiB: stop on the first over-budget or failed reading (default: 3900 for 4 GB presets)")
+    parser.add_argument("--threads", type=int, default=None,
+                        help="CPU worker threads (default: 0/auto for Bonsai pure-CPU --cpu-layers 64, else 2)")
     parser.add_argument("--local-only", action="store_true", help="Skip public inference sharing")
     parser.add_argument("--skip-install", action="store_true", help="Reuse installed Python dependencies")
     args = parser.parse_args(argv)
@@ -686,22 +804,37 @@ def parse_args(argv=None):
     if args.n_ctx is None:
         args.n_ctx = preset.default_n_ctx
     if args.n_draft is None:
-        args.n_draft = preset.default_n_draft
+        if preset.so_name == "libwayra_bonsai.so" and args.cpu_layers == 64:
+            args.n_draft = 2
+        else:
+            args.n_draft = preset.default_n_draft
+    if args.threads is None:
+        if preset.so_name == "libwayra_bonsai.so" and args.cpu_layers == 64:
+            args.threads = 0
+        else:
+            args.threads = 2
     if args.max_vram_mib is None:
         args.max_vram_mib = preset.default_max_vram_mib
+    min_threads = 0 if preset.so_name == "libwayra_bonsai.so" else 1
     if not (1 <= args.port <= 65535 and 1 <= args.n_ctx <= preset.max_n_ctx and
-            1 <= args.threads <= 64 and 0 <= args.n_draft <= preset.max_n_draft):
+            min_threads <= args.threads <= 64 and 0 <= args.n_draft <= preset.max_n_draft):
         parser.error("port, context, draft tokens or thread count out of range for selected preset")
+    has_llama_preset_opts = any(
+        x is not None for x in (
+            args.moe_cache_mib, args.moe_cache_cpu_share, args.gpu_layers,
+            args.reuse_cache, args.thinking, args.ubatch, args.kv_q8, args.copy_spans,
+        )
+    )
     if args.preset == "muse-glimmer-1.5-30b":
-        if any(x is not None for x in (args.hot_mib, args.hot_adapt_interval, args.hot_counts, args.ple)):
-            parser.error("Qwen4 hot-bank and PLE options require --preset qwen4-35b-a3b")
+        if any(x is not None for x in (args.hot_mib, args.hot_adapt_interval, args.hot_counts, args.ple)) or has_llama_preset_opts:
+            parser.error("Qwen4 and libllama options cannot be used with --preset muse-glimmer-1.5-30b")
         if args.cpu_layers is None:
             args.cpu_layers = 6
         if not (1 <= args.cpu_layers <= 52):
             parser.error("Muse --cpu-layers must be 1..52")
     elif args.preset == "qwen4-35b-a3b":
-        if args.cpu_layers is not None:
-            parser.error("--cpu-layers is only valid with --preset muse-glimmer-1.5-30b")
+        if args.cpu_layers is not None or has_llama_preset_opts:
+            parser.error("Muse and libllama options cannot be used with --preset qwen4-35b-a3b")
         if args.hot_mib is None:
             args.hot_mib = 1450
         if args.hot_counts is not None and not args.hot_counts.is_file():
@@ -712,6 +845,46 @@ def parse_args(argv=None):
             parser.error("Qwen4 --hot-mib and --hot-adapt-interval must be >= 0")
         if args.hot_mib > 0 and args.hot_counts is None and args.hot_adapt_interval == 0:
             parser.error("A nonzero static Qwen4 hot bank requires --hot-counts; use --hot-mib 0 to disable it")
+    elif preset.so_name == "libwayra_bonsai.so":
+        has_non_bonsai_opts = any(
+            x is not None for x in (
+                args.hot_mib, args.hot_adapt_interval, args.hot_counts, args.ple,
+                args.moe_cache_mib, args.moe_cache_cpu_share, args.gpu_layers, args.ubatch, args.kv_q8,
+            )
+        )
+        if has_non_bonsai_opts:
+            parser.error(f"Qwen4 and libllama-only options cannot be used with --preset {args.preset}")
+        if args.cpu_layers is None:
+            args.cpu_layers = preset.default_cpu_layers
+        if not (0 <= args.cpu_layers <= 64):
+            parser.error("Bonsai --cpu-layers must be 0..64")
+        if args.reuse_cache is None:
+            args.reuse_cache = True
+        if args.copy_spans is None:
+            args.copy_spans = preset.default_copy_spans
+    elif preset.so_name == "libwayra_llama.so":
+        if args.cpu_layers is not None or any(x is not None for x in (args.hot_mib, args.hot_adapt_interval, args.hot_counts, args.ple)):
+            parser.error(f"Muse and Qwen4 options cannot be used with --preset {args.preset}")
+        if not preset.default_cpu_moe and (args.moe_cache_mib is not None or args.moe_cache_cpu_share is not None):
+            parser.error(f"--moe-cache-* options require a MoE preset (not {args.preset})")
+        if args.moe_cache_mib is None:
+            args.moe_cache_mib = preset.default_moe_cache_mib
+        if args.moe_cache_cpu_share is None:
+            args.moe_cache_cpu_share = 0.0
+        if args.gpu_layers is None:
+            args.gpu_layers = preset.default_gpu_layers
+        if args.reuse_cache is None:
+            args.reuse_cache = True
+        if args.ubatch is None:
+            args.ubatch = min(preset.default_ubatch, args.n_ctx)
+        if args.kv_q8 is None:
+            args.kv_q8 = preset.default_kv_q8
+        if args.copy_spans is None:
+            args.copy_spans = preset.default_copy_spans
+        if args.moe_cache_mib < 0 or args.gpu_layers < -1 or not (1 <= args.ubatch <= min(512, args.n_ctx)):
+            parser.error("--moe-cache-mib must be >= 0, --gpu-layers >= -1, and --ubatch in 1..min(512, n_ctx)")
+        if not math.isfinite(args.moe_cache_cpu_share) or not (0.0 <= args.moe_cache_cpu_share <= 1.0):
+            parser.error("--moe-cache-cpu-share must be in 0.0..1.0")
     if args.max_vram_mib is not None and args.max_vram_mib < 512:
         parser.error("--max-vram-mib must be >= 512")
     if args.ple is not None and args.model is None:
@@ -737,62 +910,92 @@ def log_repo_revision() -> None:
 def main(argv=None):
     args = parse_args(argv)
     preset = PRESETS[args.preset]
+    if args.preset == "ternary-bonsai-2.5-27b":
+        pin_request = os.environ.get("WAYRA_PIN_HOST_LAYERS", "0")
+        if pin_request not in ("", "0"):
+            raise RuntimeError("WAYRA_PIN_HOST_LAYERS is no longer supported; unset it to use pageable mmap")
     if platform.system() != "Linux" or platform.machine() != "x86_64" or not shutil.which("nvidia-smi"):
         raise SystemExit("error: This launcher requires a Linux x86-64 NVIDIA GPU runtime (Colab T4)")
     log_repo_revision()
-    subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], check=True)
+    subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], check=True, timeout=1.0)
     if args.max_vram_mib is not None:
         check_vram_budget(args.max_vram_mib)
     if not args.skip_install:
         subprocess.run([sys.executable, "-m", "pip", "install", "-e", str(REPO / "air_llm"), "jinja2"], check=True)
+        _ensure_airllm_importable()
     args.cache.mkdir(parents=True, exist_ok=True)
     cache = args.cache.resolve()
-    key = os.environ.get("WAYRA_API_KEY") or secrets.token_urlsafe(32)
-    llama, bindir = build_engine(cache, args.preset)
-    env = server_env(llama, bindir, cache, key)
-    model, ple = resolve_artifacts(args, preset, cache)
-    from airllm.tunnel import CloudflareTunnel, stop_process
+    # Keep executable inputs and outputs out of recycled --cache (which may be Drive).
+    # tempfile makes a fresh owner-only runtime, removed after both children exit.
+    with tempfile.TemporaryDirectory(prefix="wayra-colab-runtime-") as temp:
+        runtime = Path(temp)
+        key = os.environ.get("WAYRA_API_KEY") or secrets.token_urlsafe(32)
+        llama, bindir = build_engine(runtime, args.preset, engine_dir=runtime)
+        env = server_env(llama, bindir, runtime, key, preset_name=args.preset, engine_dir=runtime)
+        model, ple = resolve_artifacts(args, preset, cache)
+        tunnel_binary = None if args.local_only else cloudflared(runtime)
+        if args.max_vram_mib is not None:
+            check_vram_budget(args.max_vram_mib)
+        return serve(args, preset, model, ple, env, key, tunnel_binary)
 
+
+def serve(args, preset, model, ple, env, key, tunnel_binary):
     def interrupt(*_):
         raise KeyboardInterrupt
 
-    signal.signal(signal.SIGTERM, interrupt)
+    previous = signal.signal(signal.SIGTERM, interrupt)
+    try:
+        return _run_monitored_server(args, preset, model, ple, env, key, tunnel_binary)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _ensure_airllm_importable():
+    air_llm_dir = str(REPO / "air_llm")
+    if air_llm_dir not in sys.path:
+        sys.path.insert(0, air_llm_dir)
+    importlib.invalidate_caches()
+
+
+def _run_monitored_server(args, preset, model, ple, env, key, tunnel_binary):
+    _ensure_airllm_importable()
+    from airllm.colab_watchdog import VramWatchdog
+    from airllm.tunnel import CloudflareTunnel, stop_process
+
     tunnel = None
     with subprocess.Popen(server_command(args, model, ple), env=env) as server:
-        def check_server():
-            if (code := server.poll()) is not None:
-                raise RuntimeError(f"WayraLLM inference server exited with status {code}")
-
         try:
-            base = f"http://127.0.0.1:{args.port}"
-            wait_for_server(base, key, check_server, timeout=600, expected_model_id=preset.model_id)
-            used_mib = check_vram_budget(args.max_vram_mib)
-            print(f"GPU memory after model load: {used_mib} MiB" + (
-                f" (budget <= {args.max_vram_mib} MiB)" if args.max_vram_mib is not None else ""
-            ), flush=True)
-            if not args.local_only:
-                tunnel = CloudflareTunnel(cloudflared(cache), args.port)
-                base = tunnel.start()
-                wait_for_server(base, key, tunnel.check_running, timeout=60, expected_model_id=preset.model_id)
-            print(f"WayraLLM inference ({preset.model_id}): {base}/v1", flush=True)
-            if not os.environ.get("WAYRA_API_KEY"):
-                print(f"Private Bearer key (do not share this output): {key}", flush=True)
-            ticks = 0
-            vram_strikes = 0
-            while True:
+            with VramWatchdog(server, args.max_vram_mib, check_vram_budget) as watchdog:
+                def check_server():
+                    watchdog.check()
+                    if (code := server.poll()) is not None:
+                        watchdog.check()
+                        raise RuntimeError(f"WayraLLM inference server exited with status {code}")
+                    if tunnel is not None:
+                        tunnel.check_running()
+
+                base = f"http://127.0.0.1:{args.port}"
+                wait_for_server(base, key, check_server, timeout=600, expected_model_id=preset.model_id)
                 check_server()
-                if tunnel:
-                    tunnel.check_running()
-                ticks += 1
-                if args.max_vram_mib is not None and ticks % 5 == 0:
-                    vram_strikes = poll_vram_budget(args.max_vram_mib, vram_strikes)
-                time.sleep(1)
+                if tunnel_binary is not None:
+                    tunnel = CloudflareTunnel(tunnel_binary, args.port)
+                    base = tunnel.start()
+                    wait_for_server(base, key, check_server, timeout=60, expected_model_id=preset.model_id)
+                    check_server()
+                print(f"WayraLLM inference ({preset.model_id}): {base}/v1", flush=True)
+                if not os.environ.get("WAYRA_API_KEY"):
+                    print(f"Private Bearer key (do not share this output): {key}", flush=True)
+                while True:
+                    check_server()
+                    time.sleep(0.25)
         except KeyboardInterrupt:
             return 0
         finally:
-            if tunnel:
-                tunnel.stop()
-            stop_process(server)
+            try:
+                if tunnel:
+                    tunnel.stop()
+            finally:
+                stop_process(server)
 
 
 if __name__ == "__main__":

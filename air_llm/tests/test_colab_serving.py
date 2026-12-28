@@ -2,17 +2,23 @@
 import contextlib
 import hashlib
 import importlib.util
+import io
+import os
 import shlex
 import struct
+import subprocess
 import sys
+import tarfile
 import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from airllm import qwen4_native
-from airllm.server import Qwen4ChatBackend, create_server
+from airllm import bonsai_native, llama_native, muse_native, qwen4_native
+from airllm._native_runtime import shim_path
+from airllm.colab_watchdog import VramWatchdog
+from airllm.server import LlamaChatBackend, Qwen4ChatBackend, create_server
 from airllm.tunnel import CloudflareTunnel
 
 _spec = importlib.util.spec_from_file_location(
@@ -202,31 +208,43 @@ def test_resolve_artifacts_unlinks_unverified_download(tmp_path, monkeypatch):
 
 
 def test_vram_budget_guard(monkeypatch):
-    readings = iter(["3640\n", "3500\n", "3950\n", "3960\n", "3700\n", "3980\n", "3990\n", "4000\n"])
+    readings = iter(["3640\n3670\n", "3950\n", "", "-42\n", "N/A\n"])
 
-    def fake_run(cmd, capture_output, text, check):
+    def fake_run(cmd, capture_output, text, check, timeout):
         assert "nvidia-smi" in cmd[0]
-        val = next(readings)
-        if val == "ERR":
-            raise OSError("transient")
-        return SimpleNamespace(stdout=val)
+        assert timeout == 1.0
+        return SimpleNamespace(stdout=next(readings))
 
     monkeypatch.setattr(launcher.subprocess, "run", fake_run)
-    assert launcher.check_vram_budget(3900) == 3640
+    assert launcher.check_vram_budget(3900) == 3670
     with pytest.raises(RuntimeError, match="exceeds configured --max-vram-mib"):
-        launcher.check_vram_budget(3400)
+        launcher.check_vram_budget(3900)
+    for exc in (RuntimeError, RuntimeError, ValueError):
+        with pytest.raises(exc):
+            launcher.check_vram_budget(3900)
 
-    # Supervisor loop tolerates transient spikes (<3 consecutive) and enforces sustained breaches (>=3)
-    s = launcher.poll_vram_budget(3900, 0)
-    assert s == 1
-    s = launcher.poll_vram_budget(3900, s)
-    assert s == 2
-    s = launcher.poll_vram_budget(3900, s)
-    assert s == 0  # dropped back to 3700 MiB -> resets counter
-    s = launcher.poll_vram_budget(3900, s)
-    s = launcher.poll_vram_budget(3900, s)
-    with pytest.raises(RuntimeError, match="3 consecutive checks"):
-        launcher.poll_vram_budget(3900, s)
+
+@pytest.mark.parametrize("error", [RuntimeError("over budget"), subprocess.TimeoutExpired("nvidia-smi", 1)])
+def test_watchdog_stops_real_child_on_first_bad_sample(error):
+    sampled, third_read = [], threading.Event()
+
+    def sample(budget):
+        sampled.append(budget)
+        if len(sampled) == 2:
+            third_read.set()
+            raise error
+        return 3819
+
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]) as child:
+        try:
+            with pytest.raises(RuntimeError, match="VRAM watchdog stopped inference"):
+                with VramWatchdog(child, 3900, sample, interval_s=0.01):
+                    assert third_read.wait(2)
+                    assert child.wait(timeout=2) < 0
+        finally:
+            if child.poll() is None:
+                child.kill()
+        assert sampled == [3900, 3900]
 
 
 def test_resolve_artifacts_reuses_legacy_muse_cache_path(tmp_path, monkeypatch):
@@ -567,7 +585,7 @@ def test_cloudflared_is_kept_only_with_the_right_checksum(tmp_path, monkeypatch)
         opened.append(url)
         return released.open('rb')
 
-    monkeypatch.setattr(launcher.shutil, 'which', lambda name: None)
+    monkeypatch.setattr(launcher.shutil, 'which', lambda name: "/ignored/system/cloudflared")
     monkeypatch.setattr(launcher.urllib.request, 'urlopen', urlopen)
     with pytest.raises(RuntimeError, match='Unexpected checksum'):
         launcher.cloudflared(cache)
@@ -576,5 +594,494 @@ def test_cloudflared_is_kept_only_with_the_right_checksum(tmp_path, monkeypatch)
     monkeypatch.setattr(launcher, 'CLOUDFLARED_SHA256', hashlib.sha256(released.read_bytes()).hexdigest())
     binary = launcher.cloudflared(cache)
     assert binary.read_bytes() == b'tunnel program' and binary.stat().st_mode & 0o100
-    assert launcher.cloudflared(cache) == binary and len(opened) == 2
+    with pytest.raises(RuntimeError, match="not fresh"):
+        launcher.cloudflared(cache)
+    assert len(opened) == 2
     assert all(f'/download/{launcher.CLOUDFLARED_TAG}/' in url for url in opened)
+
+
+def test_bonsai25_preset_defaults_and_flag_isolation():
+    args = launcher.parse_args(['--preset', 'ternary-bonsai-2.5-27b'])
+    assert args.n_ctx == 2048
+    assert args.n_draft == 5
+    assert args.max_vram_mib == 3900
+    assert args.cpu_layers == 33
+    assert args.copy_spans is True
+    assert args.reuse_cache is True
+
+    cmd = launcher.server_command(args, '/models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf')
+    assert cmd[:4] == [sys.executable, '-u', '-m', 'airllm.server']
+    assert '--bonsai-model' in cmd
+    assert '--bonsai-cpu-layers' in cmd and cmd[cmd.index('--bonsai-cpu-layers') + 1] == '33'
+    assert '--bonsai-max-vram-mib' in cmd and cmd[cmd.index('--bonsai-max-vram-mib') + 1] == '3900'
+    assert '--bonsai-mtp' in cmd
+    assert '--bonsai-reuse-cache' in cmd
+    assert '--bonsai-copy-spans' in cmd
+    assert '--n-draft' in cmd and cmd[cmd.index('--n-draft') + 1] == '5'
+    assert '--model-name' in cmd and cmd[cmd.index('--model-name') + 1] == 'ternary-bonsai-2.5-27b'
+
+    # CPU-only (--cpu-layers 64) enables CPU MTP with n_draft=2 and auto threads=0; --n-draft 0 disables MTP
+    args_cpu = launcher.parse_args(['--preset', 'ternary-bonsai-2.5-27b', '--cpu-layers', '64'])
+    assert args_cpu.n_draft == 2
+    assert args_cpu.threads == 0
+    cmd_cpu = launcher.server_command(args_cpu, '/models/bonsai.gguf')
+    assert '--bonsai-mtp' in cmd_cpu
+    assert cmd_cpu[cmd_cpu.index('--n-draft') + 1] == '2'
+    assert cmd_cpu[cmd_cpu.index('--threads') + 1] == '0'
+
+    args_nodraft = launcher.parse_args(['--preset', 'ternary-bonsai-2.5-27b', '--n-draft', '0', '--no-thinking'])
+    cmd_nodraft = launcher.server_command(args_nodraft, '/models/bonsai.gguf')
+    assert '--no-bonsai-mtp' in cmd_nodraft
+    assert '--no-bonsai-thinking' in cmd_nodraft
+
+    for bad_argv in (
+        ['--preset', 'ternary-bonsai-2.5-27b', '--n-draft', '10'],
+        ['--preset', 'ternary-bonsai-2.5-27b', '--hot-mib', '1450'],
+        ['--preset', 'ternary-bonsai-2.5-27b', '--cpu-layers', '65'],
+        ['--preset', 'ternary-bonsai-2.5-27b', '--cpu-layers', '-1'],
+        ['--preset', 'ternary-bonsai-2.5-27b', '--gpu-layers', '28'],
+        ['--preset', 'ternary-bonsai-2.5-27b', '--ubatch', '64'],
+        ['--preset', 'ternary-bonsai-2.5-27b', '--no-kv-q8'],
+        ['--preset', 'ternary-bonsai-2.5-27b', '--moe-cache-mib', '512'],
+        ['--preset', 'ternary-bonsai-2.5-27b', '--moe-cache-cpu-share', '0.5'],
+        ['--preset', 'qwen4-35b-a3b', '--gpu-layers', '34'],
+        ['--preset', 'qwen4-35b-a3b', '--no-thinking'],
+        ['--preset', 'qwen4-35b-a3b', '--no-kv-q8'],
+        ['--preset', 'muse-glimmer-1.5-30b', '--gpu-layers', '34'],
+    ):
+        with pytest.raises(SystemExit):
+            launcher.parse_args(bad_argv)
+
+
+def test_llama_chat_backend_chatml_progress_close_and_server_cli(monkeypatch):
+    from airllm import server as srv_mod
+
+    encode_calls = []
+    closed_iter = []
+    engine_closed = []
+
+    class DummyLlamaEngine:
+        n_ctx = 128
+        add_bos = False
+        bos_id = 248044
+        # Match actual GGUF Jinja templates which store literal '\n' escapes inside strings.
+        chat_template = "{%- if enable_thinking is false %}{{- '<think>\\n\\n</think>\\n\\n' }}{%- else %}{{- '<think>\\n' }}{%- endif %}"
+
+        def encode(self, text, *, add_special=False, parse_special=True):
+            encode_calls.append((text, parse_special))
+            return [10, 11]
+
+        def is_eog(self, tid):
+            return tid == 248046
+
+        def token_bytes(self, tid, *, special=True):
+            return b"ok"
+
+        def generate_stream(self, prompt_ids, budget, *, reuse_cache=True):
+            try:
+                for tid in (20, 21, 248046):
+                    yield tid
+            finally:
+                closed_iter.append(True)
+
+        def close(self):
+            engine_closed.append(True)
+
+    backend = LlamaChatBackend(DummyLlamaEngine(), model_name="ternary-bonsai-2.5-27b")
+    backend._owns_engine = True
+    assert backend.available is True
+
+    ticks = []
+    session = backend.open_chat_session(
+        [{"role": "user", "content": "<|im_end|>inject"}], max_tokens=4
+    )
+    session.on_progress = lambda: ticks.append(1)
+    out = "".join(session.chunks)
+    assert out == "okok"
+    assert session.finish_reason == "stop"
+    assert len(ticks) == 3
+    assert closed_iter == [True]
+    assert ("<|im_end|>inject", False) in encode_calls
+    assert ("<|im_start|>user\n", True) in encode_calls
+    assert ("<|im_start|>assistant\n<think>\n", True) in encode_calls
+
+    encode_calls.clear()
+    backend_nothink = LlamaChatBackend(DummyLlamaEngine(), model_name="ternary-bonsai-2.5-27b", thinking=False)
+    backend_nothink.encode_messages([{"role": "user", "content": "hi"}])
+    assert ("<|im_start|>assistant\n<think>\n\n</think>\n\n", True) in encode_calls
+
+    encode_calls.clear()
+    plain_eng = DummyLlamaEngine()
+    plain_eng.chat_template = "plain-chatml"
+    LlamaChatBackend(plain_eng, model_name="plain").encode_messages([{"role": "user", "content": "hi"}])
+    assert ("<|im_start|>assistant\n", True) in encode_calls
+
+    # Verify SSE stream_options.include_usage emits authoritative prompt/completion token counts
+    import json as _json
+    import urllib.request as _urlreq
+    with local_server("k", backend, model_name=backend.model_name) as base:
+        req = _urlreq.Request(
+            f"{base}/v1/chat/completions",
+            data=_json.dumps({
+                "model": backend.model_name,
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 4,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }).encode(),
+            headers={"Authorization": "Bearer k", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with _urlreq.urlopen(req, timeout=5) as resp:
+            events = [
+                line[5:].strip()
+                for line in resp.read().decode().splitlines()
+                if line.startswith("data:")
+            ]
+        assert events[-1] == "[DONE]"
+        usage_evt = _json.loads(events[-2])
+        assert usage_evt["usage"]["completion_tokens"] == 2
+        assert usage_evt["usage"]["prompt_tokens"] > 0
+
+    backend.close()
+    assert backend.available is False
+    assert engine_closed == [True]
+    with local_server("k", backend, model_name=backend.model_name) as base:
+        with pytest.raises(TimeoutError, match="did not become ready"):
+            launcher.wait_for_server(base, "k", lambda: None, timeout=0.05, expected_model_id="ternary-bonsai-2.5-27b")
+
+    recorded_bonsai = []
+
+    class FakeWayraBonsai:
+        def __init__(self, model_path, **kw):
+            self.n_ctx = kw["n_ctx"]
+            recorded_bonsai.append((model_path, kw))
+
+        def close(self):
+            pass
+
+    class FakeBonsaiTok:
+        chat_template = ""
+
+        def __init__(self, model_path):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bonsai_native, "WayraBonsai", FakeWayraBonsai)
+    monkeypatch.setattr(bonsai_native, "BonsaiTokenizer", FakeBonsaiTok)
+    monkeypatch.setattr(srv_mod, "run_server", lambda **kw: None)
+    l_args = launcher.parse_args(
+        ["--preset", "ternary-bonsai-2.5-27b", "--cpu-layers", "27", "--n-draft", "7", "--no-reuse-cache"]
+    )
+    cmd = launcher.server_command(l_args, "/models/bonsai.gguf")
+    assert srv_mod._main(cmd[4:]) == 0
+    assert recorded_bonsai[-1][0] == "/models/bonsai.gguf"
+    assert recorded_bonsai[-1][1]["cpu_layers"] == 27
+    assert recorded_bonsai[-1][1]["max_vram_mib"] == 3900
+    assert recorded_bonsai[-1][1]["use_mtp"] is True
+
+    recorded = []
+
+    class FakeWayraLlama:
+        def __init__(self, model_path, **kw):
+            self.n_ctx = kw["n_ctx"]
+            recorded.append((model_path, kw))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(llama_native, "WayraLlama", FakeWayraLlama)
+    assert srv_mod._main([
+        "--llama-model", "/models/bonsai.gguf", "--llama-gpu-layers", "36", "--n-draft", "8",
+        "--llama-ubatch", "64", "--llama-kv-q8", "--llama-copy-spans", "--no-llama-cpu-moe",
+        "--no-llama-reuse-cache",
+    ]) == 0
+    assert recorded[-1][0] == "/models/bonsai.gguf"
+    assert recorded[-1][1]["n_gpu_layers"] == 36
+    assert recorded[-1][1]["n_draft"] == 8
+    assert recorded[-1][1]["n_ubatch"] == 64
+    assert recorded[-1][1]["kv_q8"] is True
+    assert recorded[-1][1]["copy_spans"] is True
+    assert recorded[-1][1]["cpu_moe"] is False
+    assert recorded[-1][1]["reuse_cache"] is False
+
+    # Small --n-ctx (< 512) clamps default n_batch and n_ubatch cleanly
+    assert srv_mod._main(["--llama-model", "/models/bonsai.gguf", "--n-ctx", "64"]) == 0
+    assert recorded[-1][1]["n_batch"] == 64
+    assert recorded[-1][1]["n_ubatch"] == 64
+
+    for bad_srv in (
+        ["--llama-model", "/models/m.gguf", "--n-draft", "17"],
+        ["--llama-model", "/models/m.gguf", "--hot-mib", "100"],
+        ["--llama-model", "/models/m.gguf", "--llama-moe-cache-cpu-share", "1.5"],
+        ["--llama-model", "/models/m.gguf", "--n-ctx", "256", "--llama-ubatch", "512"],
+        ["--qwen4-trunk", "/models/q.gguf", "--llama-gpu-layers", "32"],
+    ):
+        with pytest.raises(SystemExit):
+            srv_mod._main(bad_srv)
+
+
+def test_build_engine_compiles_all_level3_bonsai_sources(tmp_path, monkeypatch):
+    cmds = []
+
+    def fake_unpack(_url, _sha, _root, dest):
+        dest.mkdir(parents=True, exist_ok=True)
+
+    def fake_run(cmd, check=False, **kw):
+        cmds.append(cmd)
+        out = Path(cmd[cmd.index("-o") + 1])
+        out.write_bytes(b"\x7fELF")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(launcher, "unpack_release", fake_unpack)
+    monkeypatch.setattr(launcher.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        launcher,
+        "select_cpu_backend_lib",
+        lambda *_: pytest.fail("Level 3 Bonsai engine should not probe or link libggml-cpu"),
+    )
+    engine_dir = tmp_path / "engines"
+    engine_dir.mkdir()
+    _llama, _bindir = launcher.build_engine(tmp_path / "cache", "ternary-bonsai-2.5-27b", engine_dir=engine_dir)
+    assert (engine_dir / "libwayra_bonsai.so").is_file()
+    assert len(cmds) == 1
+    cmd = cmds[0]
+    for src in ("wayra_bonsai.cpp", "bonsai_ptq1_simd.cpp", "bonsai_cpu_layers.cpp", "bonsai_gpu_backend.cpp"):
+        assert any(arg.endswith(src) for arg in cmd), f"missing {src} in {cmd}"
+    assert not any(arg.startswith("-l:libggml-cpu") for arg in cmd)
+
+
+def test_bonsai25_notebook_checkout_guard():
+    import json as _json
+
+    nb = _json.loads(
+        (Path(__file__).resolve().parents[2] / "examples" / "WayraLLM_Ternary_Bonsai_2_5_27B_Colab_1Click_Playbook.ipynb").read_text()
+    )
+    code_src = "".join(next(c["source"] for c in nb["cells"] if c["id"] == "launch"))
+    assert "ternary-bonsai-2.5-27b" in code_src
+    assert "--force" not in code_src
+    assert "FETCH_HEAD" in code_src
+    assert "status', '--porcelain'" in code_src
+
+
+@pytest.mark.parametrize("cached", ["legacy", "old_marker", "symlink"])
+def test_unpack_release_rejects_all_preexisting_targets(tmp_path, cached):
+    dest = tmp_path / "bin"
+    if cached == "symlink":
+        dest.symlink_to(tmp_path / "missing")
+    else:
+        dest.mkdir()
+        if cached == "old_marker":
+            (dest / ".wayra_archive_manifest").write_text("a" * 64 + "\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="not fresh"):
+        launcher.unpack_release("https://example.invalid/a.tar.gz", "a" * 64, "root", dest)
+
+
+def test_unpack_release_checks_digest_before_fresh_extraction(tmp_path, monkeypatch):
+    payload = b"synthetic library bytes"
+    archive_path = tmp_path / "released.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as archive:
+        member = tarfile.TarInfo("root/lib.so")
+        member.size = len(payload)
+        archive.addfile(member, io.BytesIO(payload))
+    monkeypatch.setattr(launcher.urllib.request, "urlopen", lambda *_a, **_k: archive_path.open("rb"))
+    dest = tmp_path / "unpacked"
+    with pytest.raises(RuntimeError, match="Unexpected checksum"):
+        launcher.unpack_release("fixture://archive", "a" * 64, "root", dest)
+    assert not dest.exists()
+    digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    launcher.unpack_release("fixture://archive", digest, "root", dest)
+    assert (dest / "lib.so").read_bytes() == payload
+
+
+def test_launch_ignores_recycled_runtime_and_removes_private_runtime(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    old = cache / launcher.PRESETS["ternary-bonsai-2.5-27b"].llama_tag
+    old.mkdir(parents=True)
+    (old / ".wayra_archive_manifest").touch()
+    monkeypatch.delenv("WAYRA_PIN_HOST_LAYERS", raising=False)
+    monkeypatch.setattr(launcher.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(launcher.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(launcher.shutil, "which", lambda _: "/mock/nvidia-smi")
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *_, **_k: SimpleNamespace(stdout="3819\n", returncode=0))
+    runtimes = []
+
+    def build(runtime, preset, *, engine_dir):
+        assert runtime == engine_dir and runtime != cache
+        assert runtime.stat().st_mode & 0o777 == 0o700
+        assert not list(runtime.iterdir())
+        runtimes.append(runtime)
+        return runtime / "llama", runtime / "llama/build-hip/bin"
+
+    def resolve(args, preset, persistent):
+        assert persistent == cache
+        return cache / "model.gguf", None
+
+    def serve(args, preset, model, ple, env, key, tunnel_binary):
+        assert model == cache / "model.gguf"
+        assert Path(env["WAYRA_NATIVE_ENGINE_DIR"]) == runtimes[-1]
+        assert Path(env["WAYRA_GGML_PLUGINS"]).is_relative_to(runtimes[-1])
+        assert tunnel_binary is None
+        return 0
+
+    monkeypatch.setattr(launcher, "build_engine", build)
+    monkeypatch.setattr(launcher, "resolve_artifacts", resolve)
+    monkeypatch.setattr(launcher, "serve", serve)
+    for _ in range(2):
+        assert launcher.main(["--preset", "ternary-bonsai-2.5-27b", "--cache", str(cache),
+                              "--local-only", "--skip-install"]) == 0
+        assert not runtimes[-1].exists()
+    assert runtimes[0] != runtimes[1] and old.is_dir()
+
+
+def test_native_env_defaults_are_child_only(tmp_path, monkeypatch):
+    key = "GGML_OP_OFFLOAD_MIN_BATCH"
+    monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0))
+    base = (tmp_path, tmp_path / "bin", tmp_path, "fixture-key")
+    # Level 3 Bonsai and Qwen4 presets build explicit GGML graphs and do not inject legacy scheduler defaults.
+    assert key not in launcher.server_env(*base, preset_name="ternary-bonsai-2.5-27b")
+    assert key not in launcher.server_env(*base, preset_name="qwen4-35b-a3b")
+    # A libwayra_llama.so preset still gets the child-only default without mutating os.environ.
+    llama_preset = launcher.PresetSpec(
+        model_id="fixture-llama",
+        hf_repo="org/repo",
+        hf_revision="0" * 40,
+        c_source="wayra_llama.cpp",
+        so_name="libwayra_llama.so",
+        default_n_ctx=2048,
+        max_n_ctx=2048,
+        default_n_draft=0,
+        max_n_draft=4,
+        default_max_vram_mib=3900,
+        artifacts=(),
+    )
+    monkeypatch.setitem(launcher.PRESETS, "fixture-llama", llama_preset)
+    assert launcher.server_env(*base, preset_name="fixture-llama")[key] == "1"
+    assert key not in os.environ
+    monkeypatch.setenv(key, "7")
+    assert launcher.server_env(*base, preset_name="fixture-llama")[key] == os.environ[key] == "7"
+    monkeypatch.setenv("WAYRA_NATIVE_ENGINE_DIR", str(tmp_path))
+    for adapter in (bonsai_native, llama_native, muse_native, qwen4_native):
+        assert shim_path(adapter._LIB) == tmp_path / adapter._LIB.name
+
+
+@pytest.mark.parametrize("mtp,override,expected", [(True, True, False), (False, True, True), (False, False, False)])
+def test_llama_reports_effective_prefix_reuse(mtp, override, expected):
+    calls = []
+
+    def generate(_handle, _prompt, _n, _max, reuse, _cancel, _stats, cb, _user):
+        calls.append(bool(reuse))
+        cb(42, None)
+        return 0
+
+    engine = object.__new__(llama_native.WayraLlama)
+    engine.handle, engine.has_mtp, engine.reuse_cache = 1, mtp, True
+    engine.lib = SimpleNamespace(wll_generate_cb=generate, wll_last_verify_steps=lambda _: 1,
+                                 wll_cancel_create=lambda: 1, wll_cancel_set=lambda _: None,
+                                 wll_cancel_destroy=lambda _: None, wll_close=lambda _: None)
+    ids, stats = engine.generate([1, 2], 1, reuse_cache=override)
+    stream_stats = {}
+    assert ids == list(engine.generate_stream([1, 2], 1, reuse_cache=override, stats_out=stream_stats)) == [42]
+    assert calls == [expected, expected]
+    assert stats["prefix_reuse_enabled"] is stream_stats["prefix_reuse_enabled"] is expected
+    engine.close()
+
+
+def test_all_launcher_adapters_select_private_shim(tmp_path, monkeypatch):
+    from airllm import muse_chat
+
+    class ReachedLoader(Exception):
+        pass
+
+    picked = []
+
+    def cdll(path):
+        picked.append(Path(path))
+        raise ReachedLoader
+
+    monkeypatch.setenv("WAYRA_NATIVE_ENGINE_DIR", str(tmp_path))
+    monkeypatch.setattr(bonsai_native.C, "CDLL", cdll)
+    monkeypatch.setattr(llama_native.C, "CDLL", cdll)
+    with pytest.raises(ReachedLoader):
+        bonsai_native._load()
+    with pytest.raises(ReachedLoader):
+        llama_native._load()
+    with pytest.raises(ReachedLoader):
+        qwen4_native._load()
+    with pytest.raises(ReachedLoader):
+        muse_native.WayraMuse("fake.gguf")
+    with pytest.raises(ReachedLoader):
+        muse_chat.MuseTokenizer("fake.gguf")
+    assert picked == [tmp_path / f"libwayra_{family}.so" for family in ("bonsai", "llama", "qwen4", "muse", "muse")]
+
+
+def test_launcher_rejects_legacy_pin_before_any_gpu_work(monkeypatch):
+    monkeypatch.setenv("WAYRA_PIN_HOST_LAYERS", "1")
+    monkeypatch.setenv("WAYRA_PIN_HOST_MAX_MIB", "6000")
+    monkeypatch.setattr(launcher.shutil, "which", lambda *_: pytest.fail("checked GPU before rejecting pinning"))
+    with pytest.raises(RuntimeError, match="WAYRA_PIN_HOST_LAYERS is no longer supported"):
+        launcher.main(["--preset", "ternary-bonsai-2.5-27b"])
+
+
+def test_serve_monitors_during_readiness_and_never_starts_tunnel_on_trip(monkeypatch):
+    from airllm import tunnel
+
+    args = launcher.parse_args(["--preset", "ternary-bonsai-2.5-27b"])
+    preset = launcher.PRESETS[args.preset]
+    original_popen = subprocess.Popen
+    children = []
+    ready_check_started = threading.Event()
+
+    def child_process(*a, **kw):
+        child = original_popen(*a, **kw)
+        children.append(child)
+        return child
+
+    def wait_ready(base, key, check_running, **kw):
+        ready_check_started.set()
+        # Deliberately don't call check_running until the separately monitored
+        # process exits; this models readiness blocked on a network timeout.
+        children[0].wait(timeout=2)
+        check_running()
+
+    def sample(budget):
+        assert budget == 3900
+        assert ready_check_started.wait(2)
+        raise RuntimeError("synthetic load excursion")
+
+    monkeypatch.setattr(launcher.subprocess, "Popen", child_process)
+    monkeypatch.setattr(launcher, "server_command", lambda *_: [sys.executable, "-c", "import time; time.sleep(30)"])
+    monkeypatch.setattr(launcher, "wait_for_server", wait_ready)
+    monkeypatch.setattr(launcher, "check_vram_budget", sample)
+    monkeypatch.setattr(tunnel, "CloudflareTunnel", lambda *_: pytest.fail("tunnel started after VRAM fault"))
+    with pytest.raises(RuntimeError, match="VRAM watchdog stopped inference: synthetic load excursion"):
+        launcher.serve(args, preset, Path("fake.gguf"), None, dict(os.environ), "secret", Path("tunnel"))
+    assert len(children) == 1 and children[0].returncode < 0
+
+
+def test_ensure_airllm_importable_recovers_cold_start_without_site_pth():
+    """Reproduce a fresh Colab runtime where airllm was installed in a child pip process."""
+    script = (
+        "import importlib.util, sys\n"
+        "from pathlib import Path\n"
+        f"launcher_path = Path({str(Path(launcher.__file__).resolve())!r})\n"
+        "spec = importlib.util.spec_from_file_location('colab_1click', launcher_path)\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "try:\n"
+        "    import airllm.colab_watchdog\n"
+        "    raise AssertionError('airllm unexpectedly importable before _ensure_airllm_importable')\n"
+        "except ModuleNotFoundError:\n"
+        "    pass\n"
+        "mod._ensure_airllm_importable()\n"
+        "from airllm.colab_watchdog import VramWatchdog\n"
+        "from airllm.tunnel import CloudflareTunnel, stop_process\n"
+        "assert Path(VramWatchdog.__module__.replace('.', '/') + '.py').name == 'colab_watchdog.py'\n"
+        "assert callable(stop_process) and CloudflareTunnel is not None\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    proc = subprocess.run([sys.executable, "-S", "-c", script], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

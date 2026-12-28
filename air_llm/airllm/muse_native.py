@@ -14,10 +14,10 @@ from pathlib import Path
 import numpy as np
 
 from . import muse_saved
+from ._native_runtime import default_plugins, shim_path
 
 _LOG = logging.getLogger(__name__)
 _LIB = Path(__file__).resolve().parent / "csrc" / "libwayra_muse.so"
-_PLUGINS = str(Path(os.environ.get("LLAMA_CPP", "/sandbox/llama.cpp")) / "build-hip/bin")
 N_VOCAB, MAX_BATCH, MAX_ROWS = 202048, 128, 16
 # MAX_BATCH remains safe for callers using the original fixed-size API.
 DEFAULT_BATCH, MAX_PREFILL_BATCH = MAX_BATCH, 224
@@ -161,7 +161,7 @@ class WayraMuse:
     chat_note = _note = ""
 
     def __init__(self, model, drafter=None, *, n_ctx=2048, threads=0, cpu_layers=47, fast_kernel=True,
-                 plugins=_PLUGINS, lib=_LIB, prefill_batch=DEFAULT_BATCH):
+                 plugins=None, lib=None, prefill_batch=DEFAULT_BATCH):
         self.handle = None
         self.needs_reopen = False
         self.n_ctx = _integer(n_ctx, "context size", 1, 131072)
@@ -172,7 +172,8 @@ class WayraMuse:
         if drafter is not None and (not draft_path or b"\0" in draft_path):
             raise ValueError("expected a non-empty drafter path or None")
         self.prefill_batch = prefill_batch
-        self.lib = _load(lib)
+        self.lib = _load(shim_path(_LIB) if lib is None else lib)
+        plugins = default_plugins() if plugins is None else plugins
         self.has_drafter = bool(draft_path)
         args = (os.fsencode(model), draft_path, os.fsencode(plugins),
                 self.n_ctx, threads, cpu_layers, int(fast_kernel))

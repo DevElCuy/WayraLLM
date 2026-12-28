@@ -69,6 +69,7 @@ class _ChatRequest:
     messages: List[Dict[str, Any]]
     stream: bool
     max_tokens: int
+    include_usage: bool = False
 
     @classmethod
     def parse(cls, req, default_model):
@@ -87,7 +88,9 @@ class _ChatRequest:
             if key in req and (type(req[key]) is not int or req[key] < 1):
                 raise _InvalidRequest(f"`{key}` must be a positive integer")
         limit = req.get("max_tokens", req.get("max_completion_tokens", 128))
-        return cls(model, messages, stream, limit)
+        stream_opts = req.get("stream_options")
+        include_usage = bool(isinstance(stream_opts, dict) and stream_opts.get("include_usage") is True)
+        return cls(model, messages, stream, limit, include_usage)
 
 
 def _extract_content(raw_content: Any) -> str:
@@ -284,6 +287,168 @@ class Qwen4ChatBackend:
                 self._owns_tokenizer = False
 
 
+class LlamaChatBackend:
+    """Reusable OpenAI chat adapter around WayraLlama (`libwayra_llama.so`)."""
+
+    VALID_ROLES = ("system", "user", "assistant")
+
+    def __init__(
+        self,
+        engine: Any,
+        *,
+        model_name: str = "wayra-llama",
+        render_special: bool = True,
+        reuse_cache: bool = True,
+        thinking: Optional[bool] = None,
+    ):
+        self._infer_lock = threading.Lock()
+        self._admission = threading.BoundedSemaphore(2)
+        self.engine = engine
+        self.model_name = str(model_name)
+        self.render_special = bool(render_special)
+        self.reuse_cache = bool(reuse_cache)
+        self.thinking = thinking
+        self._chat_template = str(getattr(engine, "chat_template", "") or "")
+        self.n_ctx = int(getattr(engine, "n_ctx", 4096))
+        self._closed = False
+
+    @property
+    def available(self) -> bool:
+        return not self._closed
+
+    @classmethod
+    def from_gguf(
+        cls,
+        model_path: str,
+        *,
+        model_name: str = "wayra-llama",
+        n_ctx: int = 4096,
+        n_batch: int = 512,
+        n_ubatch: int = 128,
+        threads: int = 2,
+        n_gpu_layers: int = -1,
+        cpu_moe: bool = True,
+        moe_cache_mib: int = 0,
+        moe_cache_cpu_share: float = 0.0,
+        kv_q8: bool = True,
+        n_draft: int = 0,
+        copy_spans: bool = True,
+        reuse_cache: bool = True,
+        thinking: Optional[bool] = None,
+    ) -> "LlamaChatBackend":
+        from .llama_native import WayraLlama
+
+        eng = WayraLlama(
+            model_path,
+            n_ctx=n_ctx,
+            n_batch=n_batch,
+            n_ubatch=n_ubatch,
+            threads=threads,
+            n_gpu_layers=n_gpu_layers,
+            cpu_moe=cpu_moe,
+            moe_cache_mib=moe_cache_mib,
+            moe_cache_cpu_share=moe_cache_cpu_share,
+            kv_q8=kv_q8,
+            n_draft=n_draft,
+            copy_spans=copy_spans,
+            reuse_cache=reuse_cache,
+        )
+        inst = cls(eng, model_name=model_name, reuse_cache=reuse_cache, thinking=thinking)
+        inst._owns_engine = True
+        return inst
+
+    def _assistant_prefix(self) -> str:
+        # Jinja chat templates write '<think>\n' with a literal backslash-n escape,
+        # so check for the '<think>' marker rather than a raw newline character.
+        if "<think>" in self._chat_template:
+            return "<think>\n\n</think>\n\n" if self.thinking is False else "<think>\n"
+        return ""
+
+    def encode_messages(self, messages: List[Dict[str, Any]]) -> List[int]:
+        """Encode OpenAI chat messages using ChatML framing with parse_special=False on caller content."""
+        if not isinstance(messages, list) or not messages:
+            raise _InvalidRequest("`messages` must be a non-empty list")
+        ids: List[int] = []
+        if getattr(self.engine, "add_bos", False):
+            bos_id = int(getattr(self.engine, "bos_id", -1))
+            if bos_id >= 0:
+                ids.append(bos_id)
+        for msg in messages:
+            if not isinstance(msg, dict):
+                raise _InvalidRequest("each entry in `messages` must be an object")
+            role = str(msg.get("role", "")).strip()
+            if role not in self.VALID_ROLES:
+                raise _InvalidRequest(f"unsupported message role: {role!r}")
+            content = _extract_content(msg.get("content", ""))
+            ids.extend(self.engine.encode(f"<|im_start|>{role}\n", add_special=False, parse_special=True))
+            if content:
+                ids.extend(self.engine.encode(content, add_special=False, parse_special=False))
+            ids.extend(self.engine.encode("<|im_end|>\n", add_special=False, parse_special=True))
+        ids.extend(
+            self.engine.encode(
+                "<|im_start|>assistant\n" + self._assistant_prefix(),
+                add_special=False,
+                parse_special=True,
+            )
+        )
+        return ids
+
+    def open_chat_session(self, messages: List[Dict[str, Any]], max_tokens: int = 128) -> ChatStreamSession:
+        if int(max_tokens) < 1:
+            raise _InvalidRequest("`max_tokens` must be >= 1")
+        prompt_ids = self.encode_messages(messages)
+        avail = self.n_ctx - len(prompt_ids)
+        if avail < 1:
+            raise _InvalidRequest(
+                f"Prompt ({len(prompt_ids)} tokens) leaves no room in {self.n_ctx}-token context window"
+            )
+        budget = min(int(max_tokens), avail)
+        session = ChatStreamSession(prompt_tokens=len(prompt_ids), chunks=iter(()))
+
+        def _gen() -> Iterator[str]:
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            hit_eog = False
+            if hasattr(self.engine, "generate_stream"):
+                tok_iter = self.engine.generate_stream(prompt_ids, budget, reuse_cache=self.reuse_cache)
+            else:
+                tok_ids, _ = self.engine.generate(prompt_ids, budget, reuse_cache=self.reuse_cache)
+                tok_iter = iter(tok_ids)
+            try:
+                for tid in tok_iter:
+                    if session.on_progress is not None:
+                        session.on_progress()
+                    if self.engine.is_eog(tid):
+                        hit_eog = True
+                        break
+                    session.completion_tokens += 1
+                    raw = self.engine.token_bytes(tid, special=self.render_special)
+                    piece = decoder.decode(raw, final=False)
+                    if piece:
+                        yield piece
+                    if session.completion_tokens >= budget:
+                        break
+            finally:
+                close_iter = getattr(tok_iter, "close", None)
+                if close_iter is not None:
+                    close_iter()
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                yield tail
+            session.finish_reason = "stop" if hit_eog else (
+                "length" if session.completion_tokens >= budget else "stop"
+            )
+
+        session.chunks = _gen()
+        return session
+
+    def close(self):
+        with self._infer_lock:
+            self._closed = True
+            if getattr(self, "_owns_engine", False) and hasattr(self.engine, "close"):
+                self.engine.close()
+                self._owns_engine = False
+
+
 def _log_muse_stats(tokens, stats, prompt_tokens):
     try:
         yield from tokens
@@ -424,6 +589,211 @@ class MuseChatBackend:
                 saved = getattr(self.engine, 'saved_chats', None)
                 if saved is not None:
                     saved.close()
+                self.engine.close()
+                self.tokenizer.close()
+                self._owns_resources = False
+
+
+class BonsaiChatBackend:
+    """OpenAI chat adapter for WayraLLM's Level 3 native Ternary Bonsai 2.5 27B engine (`libwayra_bonsai.so`)."""
+
+    VALID_ROLES = ("system", "user", "assistant")
+
+    def __init__(
+        self,
+        engine: Any,
+        tokenizer: Any,
+        *,
+        model_name: str = "ternary-bonsai-2.5-27b",
+        n_draft: int = 5,
+        copy_spans: bool = True,
+        reuse_cache: bool = True,
+        thinking: Optional[bool] = None,
+        render_special: bool = False,
+    ):
+        if type(n_draft) is not int or not 0 <= n_draft <= 9:
+            raise ValueError("Bonsai n_draft must be an integer in 0..9")
+        if type(copy_spans) is not bool or type(reuse_cache) is not bool:
+            raise ValueError("Bonsai copy_spans and reuse_cache must be booleans")
+        self._infer_lock = threading.Lock()
+        self._admission = threading.BoundedSemaphore(2)
+        self.engine = engine
+        self.tokenizer = tokenizer
+        self.model_name = str(model_name)
+        self.n_draft = n_draft
+        self.copy_spans = copy_spans
+        self.reuse_cache = reuse_cache
+        self.thinking = thinking
+        self.render_special = bool(render_special)
+        self._chat_template = str(getattr(tokenizer, "chat_template", "") or "")
+        self.eog_ids = tuple(getattr(tokenizer, "eog_ids", ()))
+        self._eog_set = frozenset(self.eog_ids)
+        self.n_ctx = int(getattr(engine, "n_ctx", 2048))
+        self._owns_resources = False
+        self._closed = False
+
+    @property
+    def available(self) -> bool:
+        return not self._closed and not getattr(self.engine, "needs_reopen", False)
+
+    @classmethod
+    def from_gguf(
+        cls,
+        model_path: str,
+        *,
+        model_name: str = "ternary-bonsai-2.5-27b",
+        n_ctx: int = 2048,
+        threads: int = 0,
+        cpu_layers: int = 33,
+        kv_f32: bool = False,
+        use_mtp: Optional[bool] = None,
+        max_vram_mib: int = 3900,
+        n_draft: Optional[int] = None,
+        copy_spans: bool = True,
+        reuse_cache: bool = True,
+        thinking: Optional[bool] = None,
+        plugins: Optional[str] = None,
+    ) -> "BonsaiChatBackend":
+        from .bonsai_native import BonsaiTokenizer, WayraBonsai
+
+        if n_draft is None:
+            n_draft = 2 if cpu_layers == 64 else 5
+        if n_draft == 0:
+            use_mtp = False
+        elif use_mtp is None:
+            use_mtp = True
+        tok = BonsaiTokenizer(model_path)
+        eng = None
+        try:
+            eng = WayraBonsai(
+                model_path,
+                n_ctx=n_ctx,
+                threads=threads,
+                cpu_layers=cpu_layers,
+                kv_f32=kv_f32,
+                use_mtp=use_mtp,
+                max_vram_mib=max_vram_mib,
+                plugins=plugins,
+            )
+            inst = cls(
+                eng,
+                tok,
+                model_name=model_name,
+                n_draft=n_draft,
+                copy_spans=copy_spans,
+                reuse_cache=reuse_cache,
+                thinking=thinking,
+            )
+            inst._owns_resources = True
+            return inst
+        except Exception:
+            if eng is not None:
+                eng.close()
+            tok.close()
+            raise
+
+    def _assistant_prefix(self) -> str:
+        if "<think>" in self._chat_template:
+            return "<think>\n\n</think>\n\n" if self.thinking is False else "<think>\n"
+        return ""
+
+    def encode_messages(self, messages: List[Dict[str, Any]]) -> List[int]:
+        """Encode OpenAI chat messages using ChatML framing with parse_special=False on caller content."""
+        if not isinstance(messages, list) or not messages:
+            raise _InvalidRequest("`messages` must be a non-empty list")
+        ids: List[int] = []
+        if getattr(self.tokenizer, "add_bos", False):
+            bos_id = int(getattr(self.tokenizer, "bos_id", -1))
+            if bos_id >= 0:
+                ids.append(bos_id)
+        for msg in messages:
+            if not isinstance(msg, dict):
+                raise _InvalidRequest("each entry in `messages` must be an object")
+            role = str(msg.get("role", "")).strip()
+            if role not in self.VALID_ROLES:
+                raise _InvalidRequest(f"unsupported message role: {role!r}")
+            content = _extract_content(msg.get("content", ""))
+            ids.extend(self.tokenizer.encode(f"<|im_start|>{role}\n", add_special=False, parse_special=True))
+            if content:
+                ids.extend(self.tokenizer.encode(content, add_special=False, parse_special=False))
+            ids.extend(self.tokenizer.encode("<|im_end|>\n", add_special=False, parse_special=True))
+        ids.extend(
+            self.tokenizer.encode(
+                "<|im_start|>assistant\n" + self._assistant_prefix(),
+                add_special=False,
+                parse_special=True,
+            )
+        )
+        return ids
+
+    def open_chat_session(self, messages: List[Dict[str, Any]], max_tokens: int = 128) -> ChatStreamSession:
+        if not self.available:
+            raise RuntimeError("Bonsai backend unavailable; reopen the engine")
+        if type(max_tokens) is not int or max_tokens < 1:
+            raise _InvalidRequest("`max_tokens` must be a positive integer")
+        prompt_ids = self.encode_messages(messages)
+        avail = self.n_ctx - len(prompt_ids)
+        if avail < 1:
+            raise _InvalidRequest(
+                f"Prompt ({len(prompt_ids)} tokens) leaves no room in {self.n_ctx}-token context window"
+            )
+        budget = min(int(max_tokens), avail)
+        session = ChatStreamSession(prompt_tokens=len(prompt_ids), chunks=iter(()))
+
+        def _gen() -> Iterator[str]:
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            hit_eog = False
+            stats: Dict[str, float] = {}
+            tok_iter = self.engine.generate_stream(
+                prompt_ids,
+                budget,
+                n_draft=self.n_draft,
+                eos_ids=self.eog_ids,
+                copy_spans=self.copy_spans,
+                reuse_cache=self.reuse_cache,
+                stats=stats,
+            )
+            try:
+                for tid in tok_iter:
+                    if session.on_progress is not None:
+                        session.on_progress()
+                    if tid in self._eog_set:
+                        hit_eog = True
+                        break
+                    session.completion_tokens += 1
+                    raw = self.tokenizer.token_bytes(tid, special=self.render_special)
+                    piece = decoder.decode(raw, final=False)
+                    if piece:
+                        yield piece
+                    if session.completion_tokens >= budget:
+                        break
+            finally:
+                close_iter = getattr(tok_iter, "close", None)
+                if close_iter is not None:
+                    close_iter()
+                if stats:
+                    _LOG.debug(
+                        "Bonsai request: %d prompt tokens, %d reused, prefill %.2f s, %d steps, %.2f tok/s",
+                        len(prompt_ids),
+                        int(stats.get("reused", 0)),
+                        stats.get("prefill_s", 0.0),
+                        int(stats.get("steps", 0)),
+                        stats.get("decode_tok_s", 0.0),
+                    )
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                yield tail
+            session.finish_reason = "stop" if hit_eog else (
+                "length" if session.completion_tokens >= budget else "stop"
+            )
+
+        session.chunks = _gen()
+        return session
+
+    def close(self):
+        with self._infer_lock:
+            self._closed = True
+            if self._owns_resources:
                 self.engine.close()
                 self.tokenizer.close()
                 self._owns_resources = False
@@ -658,6 +1028,9 @@ class WayraOpenAIHandler(BaseHTTPRequestHandler):
         if isinstance(self.model_instance, MuseChatBackend) and (req.get("tools") or req.get("functions")):
             self._send_error_json(400, "Muse currently supports text chat without tools")
             return
+        if isinstance(self.model_instance, (LlamaChatBackend, BonsaiChatBackend)) and (req.get("tools") or req.get("functions")):
+            self._send_error_json(400, "This backend currently supports text chat without tools")
+            return
         # A queued handler must be able to drain even if another binding of
         # the backend is still generating. Never interrupt an active GPU call.
         while not self._stopping():
@@ -789,6 +1162,19 @@ class WayraOpenAIHandler(BaseHTTPRequestHandler):
                 event({"error": {"message": message, "type": "server_error", "code": code}})
             else:
                 chunk({}, session.finish_reason)
+                if request.include_usage:
+                    event({
+                        "id": request_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": request.model,
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": session.prompt_tokens,
+                            "completion_tokens": session.completion_tokens,
+                            "total_tokens": session.prompt_tokens + session.completion_tokens,
+                        },
+                    })
             finally:
                 ping_stop.set()
                 ping_thread.join(timeout=1.0)
@@ -812,7 +1198,7 @@ def make_handler(
     BoundHandler.model_name = model_name or getattr(model_instance, "model_name", "qwen4-35b-a3b")
     BoundHandler.api_key = api_key
     BoundHandler.cors_origin = cors_origin
-    if isinstance(model_instance, (MuseChatBackend, Qwen4ChatBackend)):
+    if isinstance(model_instance, (MuseChatBackend, Qwen4ChatBackend, LlamaChatBackend, BonsaiChatBackend)):
         BoundHandler._infer_lock = model_instance._infer_lock
         BoundHandler._admission = model_instance._admission
     else:
@@ -909,6 +1295,43 @@ def _main(argv: Optional[List[str]] = None) -> int:
                         help="Tokens per block, a multiple of 64 up to 2048 (default: 256)")
     model.add_argument("--qwen4-trunk", help="Path to Qwen4 trunk GGUF (-00001-of-00002.gguf)")
     parser.add_argument("--qwen4-ple", default=None, help="Optional path to Qwen4 PLE shard (-00002-of-00002.gguf)")
+    model.add_argument("--llama-model", help="Path to ChatML GGUF served via reusable WayraLlama (libwayra_llama.so; uses <|im_start|> framing)")
+    parser.add_argument("--llama-gpu-layers", type=int, default=None,
+                        help="GPU layers to offload for --llama-model (-1=all non-overridden layers, default: -1)")
+    parser.add_argument("--llama-cpu-moe", action=argparse.BooleanOptionalAction, default=None,
+                        help="Keep MoE expert tensors on host CPU (-cmoe equivalent, default: on)")
+    parser.add_argument("--llama-moe-cache-mib", type=int, default=None,
+                        help="GPU MoE expert cache budget in MiB for --llama-model (default: 0)")
+    parser.add_argument("--llama-moe-cache-cpu-share", type=float, default=None,
+                        help="Share [0.0..1.0] of MoE cache misses computed on CPU for --llama-model (default: 0.0)")
+    parser.add_argument("--llama-reuse-cache", action=argparse.BooleanOptionalAction, default=None,
+                        help="Reuse shared prompt prefix KV cache across requests for --llama-model (bypassed while MTP is active)")
+    parser.add_argument("--llama-thinking", action=argparse.BooleanOptionalAction, default=None,
+                        help="Enable/disable <think> block framing on thinking ChatML templates for --llama-model (default: auto)")
+    parser.add_argument("--llama-kv-q8", action=argparse.BooleanOptionalAction, default=None,
+                        help="Quantize K/V cache to Q8_0 for --llama-model to save VRAM (default: on)")
+    parser.add_argument("--llama-copy-spans", action=argparse.BooleanOptionalAction, default=None,
+                        help="Enable zero-VRAM n-gram copy-span speculative drafting for --llama-model (default: on)")
+    parser.add_argument("--llama-batch", type=int, default=None,
+                        help="Prefill logical batch size for --llama-model (default: min(512, n_ctx))")
+    parser.add_argument("--llama-ubatch", type=int, default=None,
+                        help="Physical micro-batch size for --llama-model (default: min(128, batch))")
+    model.add_argument("--bonsai-model",
+                       help="Path to Ternary Bonsai 2.5 27B PTQ1_0 GGUF served via Level 3 WayraBonsai (libwayra_bonsai.so)")
+    parser.add_argument("--bonsai-cpu-layers", type=int, default=None,
+                        help="Host-resident mmap trunk layers for --bonsai-model (0..64, default: 33; streamed on GPU with remaining layers + head + MTP resident, or pure-CPU at 64)")
+    parser.add_argument("--bonsai-kv-f32", action=argparse.BooleanOptionalAction, default=None,
+                        help="Use FP32 exact KV cache for --bonsai-model (default: off / FP16)")
+    parser.add_argument("--bonsai-mtp", action=argparse.BooleanOptionalAction, default=None,
+                        help="Enable MTP block 64 speculative drafter (GPU or CPU) for --bonsai-model (default: on when n_draft > 0)")
+    parser.add_argument("--bonsai-max-vram-mib", type=int, default=None,
+                        help="Hard GPU VRAM budget in MiB for --bonsai-model (default: 3900)")
+    parser.add_argument("--bonsai-copy-spans", action=argparse.BooleanOptionalAction, default=None,
+                        help="Enable zero-VRAM n-gram copy-span drafting for --bonsai-model (default: on)")
+    parser.add_argument("--bonsai-reuse-cache", action=argparse.BooleanOptionalAction, default=None,
+                        help="Reuse exact shared prompt prefix cache across requests for --bonsai-model (default: on)")
+    parser.add_argument("--bonsai-thinking", action=argparse.BooleanOptionalAction, default=None,
+                        help="Enable/disable <think> block framing on thinking templates for --bonsai-model (default: auto)")
     parser.add_argument("--model-name", help="Model ID exposed on /v1/models")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
@@ -924,15 +1347,54 @@ def _main(argv: Optional[List[str]] = None) -> int:
         help="Decode steps between online GPU hot-expert bank refreshes (0=static; default: 32 when --hot-mib > 0 without --hot-counts, else 0)",
     )
     parser.add_argument("--n-draft", type=int,
-                        help="Qwen4 MTP 0..3 (default 1); Muse DFlash-2 0..15 (default 15 adaptive, 3 fixed)")
+                        help="Qwen4 MTP 0..3 (default 1); Muse DFlash-2 0..15 (default 15 adaptive, 3 fixed); Bonsai MTP/copy-span 0..9 (default 5 hybrid, 2 pure-CPU)")
     parser.add_argument("--api-key", default=None, help="Bearer API key (or set WAYRA_API_KEY)")
     args = parser.parse_args(argv)
+
+    has_bonsai_opts = any(
+        x is not None
+        for x in (
+            args.bonsai_cpu_layers,
+            args.bonsai_kv_f32,
+            args.bonsai_mtp,
+            args.bonsai_max_vram_mib,
+            args.bonsai_copy_spans,
+            args.bonsai_reuse_cache,
+            args.bonsai_thinking,
+        )
+    )
+    has_llama_opts = any(
+        x is not None
+        for x in (
+            args.llama_gpu_layers,
+            args.llama_cpu_moe,
+            args.llama_moe_cache_mib,
+            args.llama_moe_cache_cpu_share,
+            args.llama_reuse_cache,
+            args.llama_thinking,
+            args.llama_kv_q8,
+            args.llama_copy_spans,
+            args.llama_batch,
+            args.llama_ubatch,
+        )
+    )
+    has_muse_opts = (
+        args.muse_drafter or args.muse_cpu_layers is not None or args.muse_prefill_batch
+        or args.muse_direct or args.muse_effort or args.muse_draft_policy
+        or args.muse_copy_spans is not None or args.muse_reuse_cache is not None
+        or args.muse_saved_chats is not None
+        or args.muse_saved_chats_disk_gb is not None or args.muse_saved_chats_ram_gb is not None
+        or args.muse_saved_chats_days is not None or args.muse_saved_chats_block is not None
+    )
+    has_qwen4_opts = bool(
+        args.qwen4_ple or args.hot_mib or args.hot_counts or args.hot_adapt_interval is not None
+    )
 
     if args.muse_model is not None:
         if args.n_draft is not None and not 0 <= args.n_draft <= 15:
             parser.error("Muse --n-draft must be 0..15")
-        if args.qwen4_ple or args.hot_mib or args.hot_counts or args.hot_adapt_interval is not None:
-            parser.error("Qwen4 expert options cannot be used with Muse")
+        if has_qwen4_opts or has_llama_opts or has_bonsai_opts:
+            parser.error("Qwen4, Llama, and Bonsai options cannot be used with Muse")
         if args.muse_drafter == "":
             parser.error("--muse-drafter requires a non-empty path")
         if args.muse_saved_chats is not None and (not args.muse_saved_chats or args.muse_reuse_cache is False):
@@ -956,14 +1418,9 @@ def _main(argv: Optional[List[str]] = None) -> int:
             saved_chats_ram_gb=args.muse_saved_chats_ram_gb or 0.25, saved_chats_block=args.muse_saved_chats_block or 256,
             saved_chats_days=30 if args.muse_saved_chats_days is None else args.muse_saved_chats_days,
         )
-    else:
-        if (args.muse_drafter or args.muse_cpu_layers is not None or args.muse_prefill_batch
-                or args.muse_direct or args.muse_effort or args.muse_draft_policy
-                or args.muse_copy_spans is not None or args.muse_reuse_cache is not None
-                or args.muse_saved_chats is not None
-                or args.muse_saved_chats_disk_gb is not None or args.muse_saved_chats_ram_gb is not None
-                or args.muse_saved_chats_days is not None or args.muse_saved_chats_block is not None):
-            parser.error("Muse options require --muse-model")
+    elif args.qwen4_trunk is not None:
+        if has_muse_opts or has_llama_opts or has_bonsai_opts:
+            parser.error("Muse, Llama, and Bonsai options cannot be used with --qwen4-trunk")
         if not 1 <= args.n_ctx <= 2048:
             parser.error("Qwen4 --n-ctx must be 1..2048")
         if args.n_draft is not None and not 0 <= args.n_draft <= 3:
@@ -974,6 +1431,74 @@ def _main(argv: Optional[List[str]] = None) -> int:
             args.qwen4_trunk, ple=args.qwen4_ple, n_ctx=args.n_ctx, threads=args.threads or 6,
             hot_mib=args.hot_mib, hot_counts=args.hot_counts, hot_adapt_interval=args.hot_adapt_interval,
             n_draft=1 if args.n_draft is None else args.n_draft,
+        )
+    elif args.bonsai_model is not None:
+        if has_muse_opts or has_qwen4_opts or has_llama_opts:
+            parser.error("Muse, Qwen4, and Llama options cannot be used with --bonsai-model")
+        cpu_layers = 33 if args.bonsai_cpu_layers is None else args.bonsai_cpu_layers
+        if not 0 <= cpu_layers <= 64:
+            parser.error("--bonsai-cpu-layers must be 0..64")
+        n_draft = (2 if cpu_layers == 64 else 5) if args.n_draft is None else args.n_draft
+        if not 0 <= n_draft <= 9:
+            parser.error("--bonsai-model --n-draft must be 0..9")
+        if not 1 <= args.n_ctx <= 131072:
+            parser.error("--bonsai-model --n-ctx must be 1..131072")
+        max_vram_mib = 3900 if args.bonsai_max_vram_mib is None else args.bonsai_max_vram_mib
+        if max_vram_mib < 0:
+            parser.error("--bonsai-max-vram-mib must be >= 0")
+        backend = BonsaiChatBackend.from_gguf(
+            args.bonsai_model,
+            model_name=args.model_name or "ternary-bonsai-2.5-27b",
+            n_ctx=args.n_ctx,
+            threads=args.threads,
+            cpu_layers=cpu_layers,
+            kv_f32=False if args.bonsai_kv_f32 is None else args.bonsai_kv_f32,
+            use_mtp=(n_draft > 0) if args.bonsai_mtp is None else args.bonsai_mtp,
+            max_vram_mib=max_vram_mib,
+            n_draft=n_draft,
+            copy_spans=True if args.bonsai_copy_spans is None else args.bonsai_copy_spans,
+            reuse_cache=True if args.bonsai_reuse_cache is None else args.bonsai_reuse_cache,
+            thinking=args.bonsai_thinking,
+        )
+    else:
+        if has_muse_opts or has_qwen4_opts or has_bonsai_opts:
+            parser.error("Muse, Qwen4, and Bonsai options cannot be used with --llama-model")
+        n_draft = 0 if args.n_draft is None else args.n_draft
+        if not 0 <= n_draft <= 16:
+            parser.error("--llama-model --n-draft must be 0..16")
+        if not 1 <= args.n_ctx <= 131072:
+            parser.error("--llama-model --n-ctx must be 1..131072")
+        gpu_layers = -1 if args.llama_gpu_layers is None else args.llama_gpu_layers
+        if gpu_layers < -1:
+            parser.error("--llama-gpu-layers must be >= -1")
+        moe_cache_mib = 0 if args.llama_moe_cache_mib is None else args.llama_moe_cache_mib
+        if moe_cache_mib < 0:
+            parser.error("--llama-moe-cache-mib must be >= 0")
+        moe_share = 0.0 if args.llama_moe_cache_cpu_share is None else args.llama_moe_cache_cpu_share
+        if not (0.0 <= moe_share <= 1.0):
+            parser.error("--llama-moe-cache-cpu-share must be in 0.0..1.0")
+        n_batch = min(512, args.n_ctx) if args.llama_batch is None else args.llama_batch
+        if not 1 <= n_batch <= args.n_ctx:
+            parser.error("--llama-batch must be 1..--n-ctx")
+        n_ubatch = min(128, n_batch) if args.llama_ubatch is None else args.llama_ubatch
+        if not 1 <= n_ubatch <= n_batch:
+            parser.error("--llama-ubatch must be 1..--llama-batch")
+        backend = LlamaChatBackend.from_gguf(
+            args.llama_model,
+            model_name=args.model_name or Path(args.llama_model).stem,
+            n_ctx=args.n_ctx,
+            n_batch=n_batch,
+            n_ubatch=n_ubatch,
+            threads=args.threads or 2,
+            n_gpu_layers=gpu_layers,
+            cpu_moe=True if args.llama_cpu_moe is None else args.llama_cpu_moe,
+            moe_cache_mib=moe_cache_mib,
+            moe_cache_cpu_share=moe_share,
+            kv_q8=True if args.llama_kv_q8 is None else args.llama_kv_q8,
+            n_draft=n_draft,
+            copy_spans=True if args.llama_copy_spans is None else args.llama_copy_spans,
+            reuse_cache=True if args.llama_reuse_cache is None else args.llama_reuse_cache,
+            thinking=args.llama_thinking,
         )
     try:
         signal.signal(signal.SIGTERM, _stop)
