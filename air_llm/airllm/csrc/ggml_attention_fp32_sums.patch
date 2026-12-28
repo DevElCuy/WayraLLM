@@ -1,0 +1,101 @@
+Optional, experimental patch for llama.cpp's GPU attention in long chats.
+
+ggml adds up attention in 16-bit numbers and loses small contributions, more so
+the longer the chat. This patch adds them up in 32 bits. Apply it to the
+llama.cpp checkout you build the engine against, then rebuild llama.cpp:
+
+    git -C "$LLAMA_CPP" apply "$PWD/airllm/csrc/ggml_attention_fp32_sums.patch"
+
+What it does: this step's average error at 129k tokens drops from 12% to 0.02%
+(Muse Glimmer 1.5 30B, Radeon RX 6400), and the step gets 4-10% slower.
+What it does not show: better answers. One text was predicted slightly better,
+a newer test on another text found no gain.
+Not yet checked: other models, llama.cpp's own test suite.
+Single-token passes still exchange partial sums in 16 bits.
+Measurements: https://github.com/DevElCuy/WayraLLM/wiki/Accuracy
+
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index a4a33ae..4cc84de 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -667,10 +667,10 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+             KQ_sum[jc] = KQ_sum[jc]*KQ_max_scale + KQ_sum_add;
+ 
+ #ifdef FAST_FP16_AVAILABLE
+-            const half2 KQ_max_scale_h2 = make_half2(KQ_max_scale, KQ_max_scale);
+ #pragma unroll
+             for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
+-                VKQ[jc*((DVp/2)/warp_size) + i0/warp_size] *= KQ_max_scale_h2;
++                VKQ[jc*((DVp/2)/warp_size) + i0/warp_size].x *= KQ_max_scale;
++                VKQ[jc*((DVp/2)/warp_size) + i0/warp_size].y *= KQ_max_scale;
+             }
+ #else
+ #pragma unroll
+@@ -732,7 +732,10 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+             for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
+ #pragma unroll
+                 for (int jc_VKQ_0 = 0; jc_VKQ_0 < cpw; ++jc_VKQ_0) {
+-                    VKQ[jc_VKQ_0*((DVp/2)/warp_size) + i0/warp_size] += V_k[i0/warp_size]*KQ_k[jc_VKQ_0];
++                    const float2 v = __half22float2(V_k[i0/warp_size]);
++                    const float  w = __half2float(KQ_k[jc_VKQ_0].x);
++                    VKQ[jc_VKQ_0*((DVp/2)/warp_size) + i0/warp_size].x += v.x*w;
++                    VKQ[jc_VKQ_0*((DVp/2)/warp_size) + i0/warp_size].y += v.y*w;
+                 }
+             }
+         }
+@@ -917,7 +920,7 @@ static __global__ void flash_attn_tile(
+     __shared__ half2 Q_tmp[ncols * DKQ/2];
+     __shared__ half2 KV_tmp[nbatch_fa * (nbatch_K/2 + cpy_ne) + DVp-DV];
+     __shared__ half  KQ[ncols * nbatch_fa];
+-    __align__(16) half2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
++    __align__(16) float2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}}; // FP32: FP16 loses the small contributions of a long history
+ #else
+     __shared__ float Q_tmp[ncols * DKQ];
+     __shared__ float KV_tmp[nbatch_fa * (nbatch_K + cpy_ne) + DVp-DV];
+@@ -1031,7 +1034,12 @@ static __global__ void flash_attn_tile(
+             constexpr int cpy_ne_D = cpy_ne < (DVp/2)/warp_size ? cpy_ne : (DVp/2)/warp_size;
+ #pragma unroll
+             for (int i0 = 0; i0 < DVp/2; i0 += warp_size*cpy_ne_D) {
+-                ggml_cuda_memcpy_1<cpy_ne_D*4>(&VKQ_combine[threadIdx.y*(DVp/2) + i0 + threadIdx.x*cpy_ne_D], &VKQ[i0/warp_size]);
++                __align__(16) half2 tmp[cpy_ne_D];
++#pragma unroll
++                for (int i1 = 0; i1 < cpy_ne_D; ++i1) {
++                    tmp[i1] = make_half2(VKQ[i0/warp_size + i1].x, VKQ[i0/warp_size + i1].y);
++                }
++                ggml_cuda_memcpy_1<cpy_ne_D*4>(&VKQ_combine[threadIdx.y*(DVp/2) + i0 + threadIdx.x*cpy_ne_D], tmp);
+             }
+ #else
+             constexpr int cpy_ne_D = cpy_ne < DVp/warp_size ? cpy_ne : DVp/warp_size;
+@@ -1061,7 +1069,9 @@ static __global__ void flash_attn_tile(
+                 ggml_cuda_memcpy_1<cpy_ne_D*4>(tmp, &VKQ_combine[(threadIdx.y + ip)*(DVp/2) + i0 + threadIdx.x*cpy_ne_D]);
+ #pragma unroll
+                 for (int i1 = 0; i1 < cpy_ne_D; ++i1) {
+-                    VKQ[i0/warp_size + i1] += tmp[i1];
++                    const float2 t = __half22float2(tmp[i1]);
++                    VKQ[i0/warp_size + i1].x += t.x;
++                    VKQ[i0/warp_size + i1].y += t.y;
+                 }
+             }
+ #else
+@@ -1096,10 +1106,10 @@ static __global__ void flash_attn_tile(
+             KQ_sum[jc0] = KQ_sum[jc0]*KQ_max_scale + val;
+ 
+ #ifdef FAST_FP16_AVAILABLE
+-            const half2 KQ_max_scale_h2 = make_half2(KQ_max_scale, KQ_max_scale);
+ #pragma unroll
+             for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
+-                VKQ[jc0*((DVp/2)/warp_size) + i0/warp_size] *= KQ_max_scale_h2;
++                VKQ[jc0*((DVp/2)/warp_size) + i0/warp_size].x *= KQ_max_scale;
++                VKQ[jc0*((DVp/2)/warp_size) + i0/warp_size].y *= KQ_max_scale;
+             }
+ #else
+ #pragma unroll
+@@ -1134,7 +1144,7 @@ static __global__ void flash_attn_tile(
+             __align__(16) float2 tmp[cpy_ne_D];
+ #pragma unroll
+             for (int i1 = 0; i1 < cpy_ne_D; ++i1) {
+-                tmp[i1] = __half22float2(VKQ[jc0*((DVp/2)/warp_size) + i0/warp_size + i1]);
++                tmp[i1] = VKQ[jc0*((DVp/2)/warp_size) + i0/warp_size + i1];
+                 tmp[i1].x = fattn_normalize(tmp[i1].x, rowsum);
+                 tmp[i1].y = fattn_normalize(tmp[i1].y, rowsum);
+             }

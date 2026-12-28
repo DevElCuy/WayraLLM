@@ -1,5 +1,6 @@
 #!/bin/bash
 # Builds libwayra_muse.so against a llama.cpp checkout with a HIP build in build-hip/.
+# Optional and experimental: ggml_attention_fp32_sums.patch changes how llama.cpp adds up attention in long chats.
 set -euo pipefail
 L=${LLAMA_CPP:-/sandbox/llama.cpp}
 cd "$(dirname "$0")"
