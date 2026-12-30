@@ -7,3 +7,5 @@ dist
 __pycache__
 # Package README is generated from the top-level README.md at build time
 air_llm/README.md
+# Locally built native engine libraries
+air_llm/airllm/csrc/*.so
