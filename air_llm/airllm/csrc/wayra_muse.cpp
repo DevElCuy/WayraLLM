@@ -1,5 +1,8 @@
 // WayraLLM native engine for Muse Glimmer 1.5 30B (GGUF arch "muse-glimmer") with its DFlash-2 drafter.
 //
+// With `cpu_layers` 0 the free GPU memory is shared out by itself (see Engine::place): first a second copy of the history
+// of the layers that look back over the whole chat, then as many layers as still fit. As a chat grows, layers move to the
+// CPU. The host keeps the exact copy of the history; the one on the GPU has 8 bits and follows it.
 // The first `n_cpu` layers run on the CPU straight from the mapped file; the rest, the output head and the drafter run
 // on the GPU. Several tokens are verified per pass, so the CPU kernels unpack each weight block once for up to four
 // tokens and each K/V cell once for all of them. KV caches are rings indexed by position: a rejected token is masked by
@@ -503,11 +506,13 @@ static void op_attn_merge(ggml_tensor * dst, int ith, int nth, void *) {
 struct Seg { ggml_context * ctx = nullptr; ggml_cgraph * g = nullptr; };
 struct Plan {
     Seg cpu, gpu;
+    std::map<int, Seg> back, read;     // attention over the GPU's copy of the history, by layer: called by the CPU graph; while streaming
     Seg attn[2], ffn[3], tap[NTAP];    // streamed layers: attention (global, sliding), FFN gate, up, down
     std::deque<Mul> muls;
     ~Plan() {
         for (auto & s : {cpu, gpu}) if (s.ctx) ggml_free(s.ctx);
         for (auto & s : attn) if (s.ctx) ggml_free(s.ctx);
+        for (auto * m : {&back, &read}) for (auto & [l, s] : *m) if (s.ctx) ggml_free(s.ctx);
         for (auto & s : ffn) if (s.ctx) ggml_free(s.ctx);
         for (auto & s : tap) if (s.ctx) ggml_free(s.ctx);
     }
@@ -786,6 +791,24 @@ struct Engine {
     std::map<std::string, ggml_tensor *> sw;                               // their weights, placed in `stage`
 
     std::vector<int64_t> ring_pos, full_pos, dring_pos;                    // position held by each cell, -1 if empty
+    // ---- automatic use of the GPU memory
+    static constexpr int NGLOBAL = NLAYER / 4, LOOK_MIN = 4;    // rows per pass below which the GPU takes a slow path
+    struct Look { Engine * e; int l; int64_t T; ggml_cgraph * g; };
+    bool automatic = false, tail_old = false, cut = false;      // tail_old: the rings of the GPU's layers; cut: the chat may have become shorter
+    int most = 0, held = 0;                                     // layers the GPU can take; global layers with a copy of their history
+    int64_t held_cap = 0, held_upto = 0;                        // positions that fit, and how many are up to date
+    // ggml may add up attention in 16 bits, which loses more the longer the chat is. Such a card takes over the CPU's part only
+    // up to LOOK_FAR positions: no loss was found at 31,000 tokens, but one at 129,000.
+    static constexpr int64_t LOOK_FAR = 32768;
+    static constexpr double LOOK_ERROR = 0.02;
+    double look_error = 0;
+    bool precise() const { return look_error <= LOOK_ERROR; }
+    size_t unit = 0, flex_size = 0;                             // one layer with its ring; all of the shared memory
+    ggml_backend_buffer_t flex = nullptr, sbuf = nullptr;
+    ggml_context * fctx = nullptr, * hctx = nullptr, * sctx = nullptr;
+    ggml_tensor * hk[NLAYER]{}, * hv[NLAYER]{}, * tk[NLAYER]{}, * tv[NLAYER]{}, * look_q = nullptr, * look_y = nullptr;
+    std::deque<Look> looks;
+    std::vector<uint8_t> enc;
     History past, dpast;               // rows that left the sliding rings of the target and the drafter
     std::map<std::tuple<int, int, int, int64_t, int64_t>, std::unique_ptr<Plan>> plans;
     int64_t n_past = 0, last = 0;
@@ -813,7 +836,9 @@ struct Engine {
         fast = fast_;
         has_draft = drafter && *drafter;
         if (ctx < 1 || ctx > 131072) fail("context must be 1..131072");
-        if (cpu_layers < 1 || cpu_layers > NLAYER) fail("CPU layers must be 1..52");
+        if (cpu_layers < 0 || cpu_layers > NLAYER) fail("CPU layers must be 1..52, or 0 to choose by itself");
+        automatic = !cpu_layers;
+        if (automatic) n_cpu = NLAYER;
         if (threads < 0 || threads > 64) fail("bad thread count");
         const auto cpus = allowed_cpus(), cores = real_cores("/sys/devices/system/cpu", cpus);
         if (!threads) {
@@ -856,10 +881,12 @@ struct Engine {
         ggml_backend_cpu_set_threadpool(cpu, tp);
         load_weights();
         make_state();
-        galloc  = ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu));
-        calloc_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu));
-        if (!galloc || !calloc_) fail("cannot create graph allocators");
-        reserve();
+        if (automatic) share_out();
+        else {
+            stream_cache(std::max(ring, pad(n_ctx)));
+            allocators();
+            reserve();
+        }
         reset();
     }
     ~Engine() {
@@ -867,8 +894,8 @@ struct Engine {
         plans.clear();
         for (auto a : {galloc, calloc_}) if (a) ggml_gallocr_free(a);
         if (smallmem) munmap(smallmem, smallsize);
-        for (auto b : {wbuf, cwbuf, gbuf, cbuf, slots}) if (b) ggml_backend_buffer_free(b);
-        for (auto c : {wctx, cwctx, gctx, cctx, stctx}) if (c) ggml_free(c);
+        for (auto b : {flex, sbuf, wbuf, cwbuf, gbuf, cbuf, slots}) if (b) ggml_backend_buffer_free(b);
+        for (auto c : {fctx, hctx, sctx, wctx, cwctx, gctx, cctx, stctx}) if (c) ggml_free(c);
         if (cpu) ggml_backend_free(cpu);
         if (tp) ggml_threadpool_free(tp);
         for (auto * e : {ready, unused, layer_done}) for (int i = 0; i < 2; ++i) if (e[i]) ggml_backend_event_free(e[i]);
@@ -918,6 +945,18 @@ struct Engine {
     }
     static std::string name(int l, const std::string & n) { return "blk." + std::to_string(l) + "." + n + ".weight"; }
 
+    // Through a small buffer: the driver may keep the source pages of a copy in memory for as long as the process lives.
+    // tensor_set waits for the copy, so the buffer can be reused; tensor_set_async would not.
+    static void upload(ggml_tensor * t, const uint8_t * d) {
+        std::vector<uint8_t> piece(size_t(4) << 20);
+        const size_t n = ggml_nbytes(t);
+        for (size_t i = 0, k; i < n; i += k) {
+            k = std::min(n - i, piece.size());
+            memcpy(piece.data(), d + i, k);
+            ggml_backend_tensor_set(t, piece.data(), i, k);
+        }
+        drop_pages(d, n);       // the card has its own copy now
+    }
     void load_weights() {
         const int n = gguf_get_n_tensors(f->g), nd = has_draft ? gguf_get_n_tensors(fd->g) : 0;
         wctx  = ggml_init({ggml_tensor_overhead() * (n + nd + 1), nullptr, true});
@@ -944,27 +983,17 @@ struct Engine {
         wbuf = ggml_backend_alloc_ctx_tensors(wctx, gpu);
         if (!wbuf) fail("not enough VRAM for the weights; use more CPU layers");
         ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        // Through a small buffer: the driver may keep the source pages of a copy in memory for as long as the process lives.
-        // tensor_set waits for the copy, so the buffer can be reused; tensor_set_async would not.
-        std::vector<uint8_t> piece(size_t(4) << 20);
-        const auto upload = [&piece](ggml_tensor * t, const uint8_t * d) {
-            const size_t n = ggml_nbytes(t);
-            for (size_t i = 0, k; i < n; i += k) {
-                k = std::min(n - i, piece.size());
-                memcpy(piece.data(), d + i, k);
-                ggml_backend_tensor_set(t, piece.data(), i, k);
-            }
-            drop_pages(d, n);       // the card has its own copy now
-        };
         for (auto & [nm, t] : w)  upload(t, f->data(nm));
         for (auto & [nm, t] : dw) upload(t, fd->data(nm));
-        const char * keep = std::getenv("WAYRA_SMALL_BLOCKS");
-        if (fast && !(keep && !std::strcmp(keep, "0"))) shrink_layers();
+        if (!automatic) shrink_layers(n_cpu);
     }
     // Replaces the CPU layers' matrices by small blocks. A matrix with a block that would not come back exactly stays as it is.
-    void shrink_layers() {
+    void shrink_layers(int below) {
+        const char * keep = std::getenv("WAYRA_SMALL_BLOCKS");
+        if (!fast || (keep && !std::strcmp(keep, "0"))) return;
+        const auto wanted = [&](const std::string & nm, ggml_tensor * t) { return t->type == GGML_TYPE_Q4_K && atoi(nm.c_str() + 4) < below; };
         const auto bytes = [](ggml_tensor * t) { return GGML_PAD(ggml_nelements(t) / 256 * sizeof(SmallBlock), 64); };
-        for (auto & [nm, t] : cw) if (t->type == GGML_TYPE_Q4_K) smallsize += bytes(t);
+        for (auto & [nm, t] : cw) if (wanted(nm, t)) smallsize += bytes(t);
         // The file's pages can be dropped when memory runs short, small blocks only swapped: keep the file if it would be tight.
         if (const size_t have = available_memory(); have && have < smallsize + (size_t(2) << 30)) { smallsize = 0; return; }
         void * m = mmap(nullptr, smallsize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -972,7 +1001,7 @@ struct Engine {
         smallmem = static_cast<uint8_t *>(m);
         madvise(m, smallsize, MADV_HUGEPAGE);          // fewer address lookups; only a hint
         auto * p = smallmem;
-        for (auto & [nm, t] : cw) if (t->type == GGML_TYPE_Q4_K) {
+        for (auto & [nm, t] : cw) if (wanted(nm, t)) {
             const int64_t n = ggml_nelements(t) / 256;
             const auto * x = static_cast<const BlockQ4K *>(t->data);
             auto * s = reinterpret_cast<SmallBlock *>(p);
@@ -1056,11 +1085,294 @@ struct Engine {
         }
         return half[0] + half[1];
     }
+    void stream_cache(int64_t rows) {       // history of one streamed layer, sent to the GPU for each batch
+        sctx = ggml_init({ggml_tensor_overhead() * 4, nullptr, true});
+        for (auto ** t : {&s_k, &s_v}) *t = ggml_new_tensor_2d(sctx, GGML_TYPE_F16, HEAD * NKV, rows);
+        sbuf = ggml_backend_alloc_ctx_tensors(sctx, gpu);
+        if (!sbuf) fail("not enough VRAM for the decode state");
+        ggml_backend_buffer_clear(sbuf, 0);
+    }
+    void allocators() {
+        for (auto a : {galloc, calloc_}) if (a) ggml_gallocr_free(a);
+        gsize = csize = 0;
+        galloc  = ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu));
+        calloc_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu));
+        if (!galloc || !calloc_) fail("cannot create graph allocators");
+    }
+    size_t free_vram() {
+        ggml_backend_synchronize(gpu);
+        size_t have = 0, total = 0;
+        ggml_backend_dev_memory(ggml_backend_get_device(gpu), &have, &total);
+        return have;
+    }
+    // One fixed-width history tensor per K or V slot. Backends can add bytes
+    // beyond ggml_nbytes(), and can write those bytes when a tensor is placed.
+    struct HistorySlots {
+        const ggml_backend_buffer_type_t type;
+        const size_t align = ggml_backend_buft_get_alignment(type);
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> shape{
+            ggml_init({ggml_tensor_overhead(), nullptr, true}), ggml_free};
+
+        size_t stride(int64_t cap) {
+            if (!shape) fail("cannot size the GPU history");
+            ggml_reset(shape.get());
+            const auto * t = ggml_new_tensor_2d(shape.get(), GGML_TYPE_Q8_0, HEAD * NKV, cap);
+            return GGML_PAD(ggml_backend_buft_get_alloc_size(type, t), align);
+        }
+        size_t pair_bytes(int64_t cap) { return 2 * stride(cap); }
+    };
+    // Mean difference between the GPU's attention over a long made-up history and the exact routine of the CPU.
+    double compare_look() {
+        constexpr int64_t CELLS = 65536, R = 4;
+        std::vector<float> q(R * NHEAD * HEAD), y(q.size()), want(q.size()), part(R * NHEAD * gqa::PART), x(HEAD * NKV);
+        std::vector<ggml_fp16_t> kv[2];
+        const size_t row = ggml_row_size(GGML_TYPE_Q8_0, HEAD * NKV);
+        std::vector<uint8_t> small_kv[2];
+        uint32_t seed = 1;
+        const auto next = [&] { seed = seed * 1664525u + 1013904223u; return float(seed >> 8) / float(1 << 24) * 2 - 1; };       // -1 .. 1
+        for (auto & v : q) v = 1.7f * next();
+        for (int j = 0; j < 2; ++j) {
+            kv[j].resize(CELLS * HEAD * NKV); small_kv[j].resize(CELLS * row);
+            for (int64_t i = 0; i < CELLS; ++i) {
+                for (auto & v : x) v = j ? 1 + next() : 1.7f * next();
+                ggml_fp32_to_fp16_row(x.data(), kv[j].data() + i * HEAD * NKV, HEAD * NKV);
+                to_held(reinterpret_cast<const uint8_t *>(kv[j].data() + i * HEAD * NKV), 1, small_kv[j].data() + i * row);
+            }
+        }
+        const std::vector<ggml_fp16_t> mask(CELLS * R, 0);
+        gqa::partial(q.data(), kv[0].data(), kv[1].data(), mask.data(), nullptr, CELLS, R, 1.0f / std::sqrt(float(HEAD)), 0, 1, part.data());
+        gqa::merge(part.data(), 1, R * NHEAD, 0, R * NHEAD, want.data());
+        struct Free { ggml_context * c = nullptr; ggml_backend_buffer_t b = nullptr; ~Free() { if (b) ggml_backend_buffer_free(b); if (c) ggml_free(c); } } own;
+        own.c = c = ggml_init({ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true});
+        T = R;
+        auto * tq = ggml_new_tensor_3d(c, GGML_TYPE_F32, HEAD, NHEAD, R), * k = ggml_new_tensor_2d(c, GGML_TYPE_Q8_0, HEAD * NKV, CELLS), * v = ggml_dup_tensor(c, k);
+        auto * m = ggml_new_tensor_1d(c, GGML_TYPE_F16, CELLS * R), * out = look(tq, k, v, m, CELLS);
+        auto * graph = ggml_new_graph(c);
+        ggml_build_forward_expand(graph, out);
+        own.b = ggml_backend_alloc_ctx_tensors(c, gpu);
+        if (!own.b) fail("not enough VRAM for the decode state");
+        set(tq, q.data(), ggml_nbytes(tq)); set(k, small_kv[0].data(), ggml_nbytes(k)); set(v, small_kv[1].data(), ggml_nbytes(v)); set(m, mask.data(), ggml_nbytes(m));
+        if (ggml_backend_graph_compute(gpu, graph) != GGML_STATUS_SUCCESS) fail("GPU graph failed");
+        ggml_backend_tensor_get(out, y.data(), 0, sizeof(float) * y.size());
+        double sum = 0;
+        for (size_t i = 0; i < y.size(); i += HEAD) {
+            double d = 0, z = 0;
+            for (int64_t j = 0; j < HEAD; ++j) { d += std::pow(double(y[i + j]) - want[i + j], 2); z += std::pow(double(want[i + j]), 2); }
+            sum += std::sqrt(d / z);
+        }
+        return std::isfinite(sum) ? sum / (R * NHEAD) : 1;
+    }
+    // How many histories a chat of n positions needs on the GPU: all, or only those of the k layers that run there.
+    bool all_held(int64_t n) const { return precise() || n <= LOOK_FAR; }
+    // Takes the GPU memory that is free now, except for a reserve for other programs, and builds what the largest graphs need.
+    void share_out() {
+        const char * mib = std::getenv("WAYRA_SPARE_VRAM_MIB");
+        char * end = nullptr;
+        const long wish = mib && *mib ? std::strtol(mib, &end, 10) : 256;
+        if (wish < 0 || wish > 1 << 20 || (end && *end)) fail("WAYRA_SPARE_VRAM_MIB must be a whole number of MiB");
+        const size_t spare = size_t(wish) << 20, step = size_t(8) << 20;
+        auto * type = ggml_backend_get_default_buffer_type(gpu);
+        const size_t align = ggml_backend_buft_get_alignment(type);
+        const auto size = [&](const ggml_tensor * t) { return GGML_PAD(ggml_backend_buft_get_alloc_size(type, t), align); };
+        const size_t ring_bytes = GGML_PAD(ggml_row_size(GGML_TYPE_F16, HEAD * NKV) * ring, align);
+        const int64_t full = pad(n_ctx);
+        HistorySlots history{type};
+        const size_t all_history = NGLOBAL * history.pair_bytes(full);
+        const size_t least = NGLOBAL * history.pair_bytes(std::min<int64_t>(full, 4096));
+        look_error = full > LOOK_FAR ? compare_look() : 0;
+        unit = 2 * ring_bytes;
+        for (auto & [nm, t] : cw) if (atoi(nm.c_str() + 4) == NLAYER - 1) unit += size(t);
+        size_t scratch = size_t(64) << 20;
+        for (int turn = 0;; ++turn) {
+            const size_t have = free_vram(), taken = spare + scratch, room = have > taken ? have - taken : 0;
+            const auto rest = [&](int64_t rows) { const size_t b = 2 * ggml_row_size(GGML_TYPE_F16, HEAD * NKV) * rows; return room > b ? room - b : 0; };
+            const bool all = all_held(full) && rest(ring) >= all_history;       // then no history has to be sent while streaming
+            flex_size = std::min(all ? rest(ring) : rest(std::max(ring, full)), unit * (NLAYER - 1) + all_history) / align * align;
+            stream_cache(all ? ring : std::max(ring, full));
+            most = flex_size > least ? std::min<int>((flex_size - least) / unit, NLAYER - 1) : 0;
+            if (flex_size) {
+                flex = ggml_backend_buft_alloc_buffer(type, flex_size);
+                if (!flex) fail("not enough VRAM; close other programs that use the GPU");
+                ggml_backend_buffer_set_usage(flex, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                ggml_backend_buffer_clear(flex, 0);
+            }
+            fctx = ggml_init({ggml_tensor_overhead() * (most * 24 + 1), nullptr, true});
+            for (int l = NLAYER - most; l < NLAYER; ++l) {         // layers from the end of the memory, the history from its start
+                auto * at = static_cast<uint8_t *>(ggml_backend_buffer_get_base(flex)) + flex_size - (NLAYER - l) * unit;
+                const auto put = [&](ggml_tensor * t) {
+                    if (ggml_backend_tensor_alloc(flex, t, at) != GGML_STATUS_SUCCESS) fail("cannot place a layer on the GPU");
+                    at += size(t);
+                };
+                const std::string b = "blk." + std::to_string(l) + ".";
+                for (auto & [nm, t] : cw) if (nm.rfind(b, 0) == 0) { w[nm] = ggml_dup_tensor(fctx, t); ggml_set_name(w[nm], nm.c_str()); put(w[nm]); }
+                // the ring, or room for the exact new rows of a global layer on their way to the host
+                for (auto ** t : sliding(l) ? std::array{&G.k[l], &G.v[l]} : std::array{&tk[l], &tv[l]}) { *t = ggml_new_tensor_2d(fctx, GGML_TYPE_F16, HEAD * NKV, sliding(l) ? ring : batch_cap); put(*t); }
+            }
+            allocators();
+            reserve();
+            const size_t left = free_vram();
+            if (left + step >= spare || turn == 3 || !flex) break;
+            scratch += spare - left + step;
+            if (hctx) ggml_free(hctx);
+            for (auto b : {flex, sbuf}) ggml_backend_buffer_free(b);
+            for (auto c : {fctx, sctx}) ggml_free(c);
+            flex = sbuf = nullptr; fctx = sctx = hctx = nullptr; held = 0; n_cpu = NLAYER;
+            for (auto it = w.begin(); it != w.end();) it = it->first.rfind("blk.", 0) == 0 ? w.erase(it) : std::next(it);
+        }
+        held = 0; n_cpu = NLAYER;                  // nothing has been copied yet
+        shrink_layers(NLAYER - most);
+        place(1, true);
+    }
+    // Shares the memory out for a chat of n positions. The history goes first: it saves more time per MiB than a layer does.
+    void place(int64_t n, bool fill) {
+        const int64_t full = pad(n_ctx);
+        n = std::min<int64_t>(n, n_ctx);
+        const bool all = all_held(n);
+        const int64_t far = all && !precise() ? std::min(full, LOOK_FAR) : full;      // imprecise copies end there
+        int k = 0, h = 0;
+        int64_t cap = far;
+        size_t stride = 0;
+        if (flex) {
+            HistorySlots history{ggml_backend_buffer_get_type(flex)};
+            const int64_t need = pad(n);
+            const size_t need_bytes = history.pair_bytes(need);
+            for (k = most;; --k) {
+                const size_t room = flex_size - k * unit;
+                h = all ? NGLOBAL : k / 4 + (k % 4 > 0);              // every fourth layer, counted from the last
+                if (!h) break;
+                const size_t per_history = room / h;
+                if (need_bytes <= per_history) {
+                    // Find the largest fitting capacity in 256-position blocks. For fixed
+                    // row width, the backend's allocation size grows with the row count.
+                    int64_t lo = need / 256, hi = far / 256;
+                    while (lo < hi) {
+                        const int64_t mid = (lo + hi + 1) / 2;
+                        if (history.pair_bytes(mid * 256) <= per_history) lo = mid;
+                        else hi = mid - 1;
+                    }
+                    cap = lo * 256;
+                    break;
+                }
+                if (!k) {
+                    h = std::min<size_t>(NGLOBAL, room / history.pair_bytes(far));   // not enough room for every history
+                    break;
+                }
+            }
+            if (h) stride = history.stride(cap);
+        }
+        const int first = NLAYER - k, before = n_cpu;
+        if (first == n_cpu && h == held && cap == held_cap) return;
+        for (auto b : {dma, gpu}) if (b) ggml_backend_synchronize(b);
+        plans.clear(); looks.clear();
+        if (hctx) ggml_free(hctx);
+        hctx = ggml_init({ggml_tensor_overhead() * (2 * NGLOBAL + 1), nullptr, true});
+        std::fill(std::begin(hk), std::end(hk), nullptr); std::fill(std::begin(hv), std::end(hv), nullptr);
+        const size_t limit = flex_size - k * unit;
+        for (int i = 0; i < h; ++i) for (int j = 0; j < 2; ++j) {
+            auto *& t = (j ? hv : hk)[all ? 4 * i + 3 : NLAYER - 1 - 4 * i];
+            t = ggml_new_tensor_2d(hctx, GGML_TYPE_Q8_0, HEAD * NKV, cap);
+            const size_t offset = (2 * i + j) * stride;
+            if (offset > limit || stride > limit - offset || ggml_backend_buffer_get_alloc_size(flex, t) > stride)
+                fail("GPU history does not fit its slot");
+            auto * at = static_cast<uint8_t *>(ggml_backend_buffer_get_base(flex)) + offset;
+            if (ggml_backend_tensor_alloc(flex, t, at) != GGML_STATUS_SUCCESS) fail("cannot place the history on the GPU");
+            ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));       // masked cells are still read: they must be numbers
+        }
+        if (fill) for (int l = first; l < before; ++l) for (auto & [nm, t] : cw) if (atoi(nm.c_str() + 4) == l) upload(w.at(nm), f->data(nm));
+        n_cpu = first; held = h; held_cap = cap; held_upto = 0; tail_old = true;
+    }
+    // ggml's 8-bit rows of host rows a .. b-1
+    static void to_held(const uint8_t * from, int64_t n, uint8_t * o) {
+        float x[HEAD * NKV];
+        for (int64_t i = 0; i < n; ++i) {
+            ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(from) + i * HEAD * NKV, x, HEAD * NKV);
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, x, o + i * ggml_row_size(GGML_TYPE_Q8_0, HEAD * NKV), 0, 1, HEAD * NKV, nullptr);
+        }
+    }
+    // Brings the GPU's copies up to position p0: what was read, restored or loaded without them, or all after a move.
+    void follow(int64_t p0) {
+        held_upto = std::min(held_upto, p0);
+        constexpr int64_t STEP = 1024;
+        const size_t row = ggml_row_size(GGML_TYPE_Q8_0, HEAD * NKV);
+        const int64_t a = held_upto, n = p0 - a;
+        if (held && n > 0) for (int l = 3; l < NLAYER; l += 4) if (hk[l]) for (int j = 0; j < 2; ++j) {
+            auto * from = j ? H.v[l] : H.k[l], * to = j ? hv[l] : hk[l];
+            enc.resize(n * row);
+            std::atomic<int64_t> next{0};
+            const auto part = [&] {
+                for (int64_t i; (i = next.fetch_add(STEP)) < n;)
+                    to_held(static_cast<const uint8_t *>(from->data) + (a + i) * from->nb[1], std::min(STEP, n - i), enc.data() + i * row);
+            };
+            {
+                std::vector<std::future<void>> pool;       // waits for its threads even if starting one fails
+                for (int t = 1; t < std::min<int64_t>(n_threads, (n + STEP - 1) / STEP); ++t) pool.push_back(std::async(std::launch::async, part));
+                part();
+            }
+            ggml_backend_tensor_set(to, enc.data(), a * row, n * row);
+        }
+        if (n > STEP) std::vector<uint8_t>().swap(enc);
+        held_upto = p0;
+        if (tail_old) for (int l = n_cpu; l < NLAYER; ++l) if (sliding(l)) {
+            ggml_backend_tensor_set(G.k[l], H.k[l]->data, 0, ggml_nbytes(G.k[l]));
+            ggml_backend_tensor_set(G.v[l], H.v[l]->data, 0, ggml_nbytes(G.v[l]));
+        }
+        tail_old = false;
+    }
+    // Copies the new rows of the GPU's own layers to the host, which holds the exact copy of everything.
+    void fetch_tail(const std::vector<int32_t> & ring_cells, int64_t p0, int64_t n) {
+        for (int l = n_cpu; l < NLAYER; ++l) for (int j = 0; j < 2; ++j) {
+            const bool sl = sliding(l);
+            auto * from = sl ? (j ? G.v[l] : G.k[l]) : (j ? tv[l] : tk[l]), * to = j ? H.v[l] : H.k[l];
+            const size_t row = to->nb[1];
+            for (int64_t a = 0; a < n;) {
+                const int64_t cell = sl ? ring_cells[a] : p0 + a, len = sl ? std::min(n - a, ring - cell) : n - a;
+                ggml_backend_tensor_get_async(gpu, from, static_cast<uint8_t *>(to->data) + cell * row, (sl ? cell : a) * row, len * row);
+                a += len;
+            }
+        }
+        ggml_backend_synchronize(gpu);
+    }
+    // One layer's attention over the whole chat, computed on the GPU while the CPU's graph waits.
+    static void op_look(ggml_tensor * dst, int ith, int, void * u) {
+        if (ith) return;
+        auto & x = *static_cast<Look *>(u);
+        auto & e = *x.e;
+        const size_t row = ggml_row_size(GGML_TYPE_Q8_0, HEAD * NKV);
+        static_assert(STREAM_MIN * HEAD * NKV * 2 <= 16384, "stack use");
+        uint8_t rows[2][STREAM_MIN * HEAD * NKV * 2];
+        ggml_backend_tensor_set_async(e.gpu, e.look_q, dst->src[0]->data, 0, sizeof(float) * HEAD * NHEAD * x.T);
+        for (int j = 0; j < 2; ++j) {
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, static_cast<const float *>(dst->src[1 + j]->data), rows[j], 0, x.T, HEAD * NKV, nullptr);
+            ggml_backend_tensor_set_async(e.gpu, j ? e.hv[x.l] : e.hk[x.l], rows[j], e.n_past * row, x.T * row);
+        }
+        if (ggml_backend_graph_compute_async(e.gpu, x.g) != GGML_STATUS_SUCCESS) e.look_failed = true;
+        ggml_backend_tensor_get_async(e.gpu, e.look_y, dst->data, 0, sizeof(float) * HEAD * NHEAD * x.T);
+        ggml_backend_synchronize(e.gpu);
+    }
+    bool look_failed = false;
+    ggml_tensor * look(ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * m, int64_t cells) {
+        const auto kv = [&](ggml_tensor * t) { return ggml_permute(c, ggml_view_3d(c, t, HEAD, NKV, cells, ggml_row_size(t->type, HEAD), t->nb[1], 0), 0, 2, 1, 3); };
+        const int64_t R = std::max<int64_t>(T, LOOK_MIN);
+        if (R > T) q = ggml_pad(c, ggml_cont(c, q), 0, 0, R - T, 0);
+        auto * y = ggml_flash_attn_ext(c, ggml_permute(c, q, 0, 2, 1, 3), kv(k), kv(v), ggml_view_2d(c, m, cells, R, cells * sizeof(ggml_fp16_t), 0), 1.0f / std::sqrt(float(HEAD)), 0.0f, 0.0f);
+        if (!ggml_backend_supports_op(gpu, y)) fail("flash attention is not supported by this backend");
+        return v2(ggml_reshape_2d(c, y, HEAD * NHEAD, R), T);
+    }
+    void build_back(Plan & p, int64_t nfull) {
+        now = &p;
+        for (int l = 0; l < n_cpu; ++l) if (hk[l]) {
+            auto & s = p.back[l];
+            begin(s, 32);
+            store(look(ggml_view_3d(c, look_q, HEAD, NHEAD, T, look_q->nb[1], look_q->nb[2], 0), hk[l], hv[l], G.mask_full, nfull), v2(look_y, T));
+            finish(s, false);
+        }
+    }
+    Plan * now = nullptr;
     void make_state() {
         const auto F = GGML_TYPE_F32;
         gctx = ggml_init({ggml_tensor_overhead() * 256, nullptr, true});
         cctx = ggml_init({ggml_tensor_overhead() * 256, nullptr, true});
-        side(H, cctx, 0, n_cpu);
+        side(H, cctx, 0, n_cpu);       // automatic: all layers, as the exact copy
         side(G, gctx, n_cpu, NLAYER);
         h_in  = ggml_new_tensor_2d(cctx, F, N, batch_cap);
         h_out = ggml_new_tensor_2d(cctx, F, N, batch_cap);
@@ -1068,7 +1380,10 @@ struct Engine {
         g_in = ggml_new_tensor_2d(gctx, F, N, batch_cap);
         stage = ggml_new_tensor_1d(gctx, GGML_TYPE_I8, stage_layout(false));
         s_act = ggml_new_tensor_2d(gctx, F, NFF, batch_cap);
-        for (auto ** t : {&s_k, &s_v}) *t = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, HEAD * NKV, std::max(ring, pad(n_ctx)));
+        if (automatic) {
+            look_q = ggml_new_tensor_3d(gctx, F, HEAD, NHEAD, STREAM_MIN);
+            look_y = ggml_new_tensor_2d(gctx, F, HEAD * NHEAD, STREAM_MIN);
+        }
         ids  = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, batch_cap);
         logits = ggml_new_tensor_2d(gctx, F, VOCAB, DMAX);
         if (has_draft) {
@@ -1089,7 +1404,7 @@ struct Engine {
         if (n_ctx > ring) {
             const int64_t cap = std::min(pad(n_ctx - ring), HISTORY);
             std::vector<ggml_tensor *> t, d;
-            for (int l = 0; l < NLAYER; ++l) if (sliding(l)) for (auto * x : l < n_cpu ? std::array{H.k[l], H.v[l]} : std::array{G.k[l], G.v[l]}) t.push_back(x);
+            for (int l = 0; l < NLAYER; ++l) if (sliding(l)) for (auto * x : {home(l).k[l], home(l).v[l]}) t.push_back(x);
             past.open(std::move(t), cap);
             if (has_draft) {
                 for (int l = 0; l < DLAYER; ++l) for (auto * x : {d_k[l], d_v[l]}) d.push_back(x);
@@ -1097,6 +1412,7 @@ struct Engine {
             }
         }
     }
+    Side & home(int l) { return automatic || l < n_cpu ? H : G; }      // where the exact rows are
     // Before cells of positions n_past .. n_past+n-1 are written: save the earlier positions they still hold.
     void keep_rows(History & h, const std::vector<int64_t> & held, int64_t n) {
         if (!h.cap) return;
@@ -1125,6 +1441,8 @@ struct Engine {
         GraphOperation operation{needs_reopen};
         for (auto b : {dma, gpu}) if (b) ggml_backend_synchronize(b);
         ggml_backend_buffer_clear(gbuf, 0);
+        ggml_backend_buffer_clear(sbuf, 0);
+        held_upto = 0; tail_old = cut = true;
         // Zero the host cache by giving its pages back: they read as zero and take no memory until they are used.
         auto * c = static_cast<uint8_t *>(ggml_backend_buffer_get_base(cbuf));
         const size_t size = ggml_backend_buffer_get_size(cbuf);
@@ -1172,13 +1490,21 @@ struct Engine {
         return ggml_custom_4d(c, GGML_TYPE_F32, weight->ne[1], in.x->ne[1], 1, 1, &in.q, 1, op_mul, GGML_N_TASKS_MAX, &muls->back());
     }
     ggml_tensor * attend(ggml_backend_t be, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * kc, ggml_tensor * vc,
-                         ggml_tensor * cells, ggml_tensor * mask, int64_t nkv, int64_t heads_kv) {
+                         ggml_tensor * cells, ggml_tensor * mask, int64_t nkv, int64_t heads_kv, int l = -1, ggml_tensor * new_k = nullptr, ggml_tensor * new_v = nullptr) {
         auto * ix = ggml_view_1d(c, cells, T, 0);
         ggml_build_forward_expand(g, ggml_set_rows(c, kc, ggml_reshape_2d(c, k, HEAD * heads_kv, T), ix));
         ggml_build_forward_expand(g, ggml_set_rows(c, vc, ggml_reshape_2d(c, v, HEAD * heads_kv, T), ix));
         auto kv = [&](ggml_tensor * t) {
             return ggml_permute(c, ggml_view_3d(c, t, HEAD, heads_kv, nkv, HEAD * ggml_type_size(t->type), t->nb[1], 0), 0, 2, 1, 3);
         };
+        if (new_k) { store(ggml_reshape_2d(c, k, HEAD * NKV, T), v2(new_k, T)); store(ggml_reshape_2d(c, v, HEAD * NKV, T), v2(new_v, T)); }
+        if (be == gpu && kc->type == GGML_TYPE_Q8_0) return look(q, kc, vc, mask, nkv);
+        if (be == cpu && l >= 0 && hk[l]) {
+            if (!ggml_is_contiguous(q) || !ggml_is_contiguous(k) || !ggml_is_contiguous(v)) fail("unexpected attention layout");
+            looks.push_back({this, l, T, now->back.at(l).g});
+            ggml_tensor * in[] = {q, k, v};
+            return ggml_custom_4d(c, GGML_TYPE_F32, HEAD * NHEAD, T, 1, 1, in, 3, op_look, GGML_N_TASKS_MAX, &looks.back());
+        }
         auto * m = ggml_view_2d(c, mask, nkv, T, nkv * sizeof(ggml_fp16_t), 0);
         if (be == cpu && fast) {
             static_assert(HEAD == gqa::D && NHEAD == gqa::NQ && NKV == gqa::NKV && STREAM_MIN <= gqa::MAX_ROWS, "attention geometry");
@@ -1194,7 +1520,8 @@ struct Engine {
     ggml_tensor * rope(ggml_tensor * x, ggml_tensor * pos, int mode) {
         return ggml_rope_ext(c, x, ggml_view_1d(c, pos, T, 0), nullptr, HEAD, mode, 0, ROPE, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
     }
-    template <class F> ggml_tensor * attn_half(F && W, ggml_tensor * h, bool host, bool slide, ggml_tensor * kc, ggml_tensor * vc, int64_t nring, int64_t nfull) {
+    template <class F> ggml_tensor * attn_half(F && W, ggml_tensor * h, bool host, bool slide, ggml_tensor * kc, ggml_tensor * vc, int64_t nring, int64_t nfull,
+                                                  int l = -1, ggml_tensor * new_k = nullptr, ggml_tensor * new_v = nullptr) {
         auto & s = host ? H : G;
         auto x = input(rms(h, W("attn_norm")), host);
         auto * q = rms(ggml_reshape_3d(c, linear(W("attn_q"), x), HEAD, NHEAD, T), W("attn_q_norm"));
@@ -1202,14 +1529,16 @@ struct Engine {
         auto * v = linear(W("attn_v"), x);
         if (slide) { q = rope(q, s.pos, GGML_ROPE_TYPE_NORMAL); k = rope(k, s.pos, GGML_ROPE_TYPE_NORMAL); }
         auto * y = slide ? attend(host ? cpu : gpu, q, k, v, kc, vc, s.ring, s.mask_ring, nring, NKV)
-                         : attend(host ? cpu : gpu, q, k, v, kc, vc, s.cell, s.mask_full, nfull, NKV);
+                         : attend(host ? cpu : gpu, q, k, v, kc, vc, s.cell, s.mask_full, nfull, NKV, l, new_k, new_v);
         y = ggml_mul(c, y, ggml_sigmoid(c, linear(W("attn_gate"), x)));
         return ggml_add(c, h, rms(linear(W("attn_output"), input(y, host)), W("post_attention_norm"), POST_EPS));
     }
     ggml_tensor * layer(int l, ggml_tensor * h, bool host, int64_t nring, int64_t nfull) {
         auto & s = host ? H : G;
         auto W = [&](const char * n) { return (host ? cw : w).at(name(l, n)); };
-        h = attn_half(W, h, host, sliding(l), s.k[l], s.v[l], nring, nfull);
+        const bool copy = automatic && !host && !sliding(l);         // reads and writes the 8-bit copy
+        h = copy ? attn_half(W, h, host, false, hk[l], hv[l], nring, nfull, l, tk[l], tv[l])
+                 : attn_half(W, h, host, sliding(l), s.k[l], s.v[l], nring, nfull, l);
         auto z = input(rms(h, W("ffn_norm")), host);
         auto * y = ggml_mul(c, ggml_silu(c, linear(W("ffn_gate"), z)), linear(W("ffn_up"), z));
         return ggml_add(c, h, rms(linear(W("ffn_down"), input(y, host)), W("post_ffw_norm"), POST_EPS));
@@ -1217,7 +1546,12 @@ struct Engine {
     void build_stream(Plan & p, int64_t nring, int64_t nfull) {
         auto W = [&](const char * n) { return sw.at(n); };
         auto open = [&](Seg & s) { begin(s, 256); return v2(g_in, T); };
-        for (int i = 0; i < 2; ++i) {
+        for (int l = 0; l < n_cpu; ++l) if (hk[l]) {
+            auto * h = open(p.read[l]);
+            store(attn_half(W, h, false, false, hk[l], hv[l], nring, nfull, l, s_k, s_v), v2(g_in, T));
+            finish(p.read[l], false);
+        }
+        for (int i = held == NGLOBAL ? 1 : 0; i < 2; ++i) {
             auto * h = open(p.attn[i]);
             store(attn_half(W, h, false, i == 1, s_k, s_v, nring, nfull), v2(g_in, T));
             finish(p.attn[i], false);
@@ -1274,6 +1608,7 @@ struct Engine {
         ggml_tensor * h;
         if (T >= STREAM_MIN) build_stream(*p, nring, nfull);
         else {
+            build_back(*p, nfull);
             begin(p->cpu, 4096);
             h = ggml_rms_norm(c, v2(h_in, T), EPS);
             for (int l = 0; l < n_cpu; ++l) {
@@ -1344,15 +1679,17 @@ struct Engine {
         return *(plans[key] = std::move(p));
     }
     void reserve() {      // size the scratch buffers for the largest shapes before any graph that is kept
-        const int64_t r = ring, full = pad(n_ctx);
-        for (int round = 0; round < 2; ++round) {
+        const int64_t r = ring;
+        for (int round = 0; round < (automatic ? 4 : 2); ++round) {
+            if (automatic) place(round % 2 ? n_ctx : 1, false);        // most layers on the GPU, and the longest chat
+            const int64_t full = automatic && held == NGLOBAL ? held_cap : pad(n_ctx);
             decode_plan(batch_cap, 1, true, r, full);
             // The streamed prefill does not reserve CPU graph memory. Include
             // the largest non-streamed tail, not just the verification width.
             decode_plan(STREAM_MIN - 1, DMAX, true, r, full);
             decode_plan(DMAX, DMAX, true, r, full);
             if (has_draft) draft_plan(DMAX, r);
-            plans.clear();
+            plans.clear(); looks.clear();
             if (round == 0) { gsize = 0; csize = 0; }
         }
         gsize = ggml_gallocr_get_buffer_size(galloc, 0);
@@ -1398,7 +1735,7 @@ struct Engine {
             const int half = part % 2;
             if (dma && used[half]) ggml_backend_event_wait(q, unused[half]);
             for (const char * nm : parts()[part]) to_gpu(q, sw.at(nm), cw.at(name(l, nm)));
-            if (part == 0 && p0) {                 // the previous layer's rows were read back before its half was released
+            if (part == 0 && p0 && !hk[l]) {       // the previous layer's rows were read back before its half was released
                 const size_t size = row * std::min(sliding(l) ? nring : nfull, p0);
                 ggml_backend_tensor_set_async(q, s_k, H.k[l]->data, 0, size);
                 ggml_backend_tensor_set_async(q, s_v, H.v[l]->data, 0, size);
@@ -1415,12 +1752,12 @@ struct Engine {
             if (has_draft && tap(l) >= 0) go(p.tap[tap(l)]);
             const bool sl = sliding(l);
             load(l, 0);
-            run(p.attn[sl], 0);
+            run(hk[l] ? p.read.at(l) : p.attn[sl], 0);
             if (dma) load(l, 1);                   // before the read-back, which may block until the attention is done
             ggml_tensor * host[2] = {H.k[l], H.v[l]}, * dev[2] = {s_k, s_v};
             for (int64_t a = 0; a < n;) {          // new K/V rows go back to the host cache, split where the ring wraps
                 const int64_t cell = sl ? ring_cells[a] : p0 + a, len = sl ? std::min(n - a, ring - cell) : n - a;
-                for (int i = 0; i < 2; ++i) ggml_backend_tensor_get_async(gpu, dev[i], static_cast<uint8_t *>(host[i]->data) + cell * row, cell * row, len * row);
+                for (int i = 0; i < 2; ++i) ggml_backend_tensor_get_async(gpu, dev[i], static_cast<uint8_t *>(host[i]->data) + cell * row, (hk[l] ? a : cell) * row, len * row);
                 a += len;
             }
             release(0);
@@ -1449,6 +1786,11 @@ struct Engine {
 
         const int64_t nring = std::min(pad(p0 + n), ring), nfull = std::min(pad(p0 + n), pad(n_ctx));
         GraphOperation operation{needs_reopen};
+        if (automatic) {
+            if (cut || p0 + n > held_cap) place(p0 + n + (cut ? 2048 : 1024), true);
+            cut = false;
+            follow(p0);
+        }
         auto & p = decode_plan(n, rows, lg != nullptr, nring, nfull);
         keep_rows(past, ring_pos, n);
         if (has_draft) keep_rows(dpast, dring_pos, n);
@@ -1460,6 +1802,7 @@ struct Engine {
         std::vector<ggml_fp16_t> mr, mf;
         fill_mask(mr, ring_pos, nring, p0, n, WINDOW, true);
         fill_mask(mf, full_pos, nfull, p0, n, INT64_MAX, true);
+        for (int64_t t = n; automatic && t < LOOK_MIN; ++t) mf.insert(mf.end(), nfull, ggml_fp16_t(0));       // unused rows of look()
         for (auto * s : {&H, &G}) {
             set(s->pos, pos.data(), 4 * n); set(s->ring, rc.data(), 4 * n); set(s->cell, fc.data(), 4 * n);
             set(s->mask_ring, mr.data(), 2 * mr.size()); set(s->mask_full, mf.data(), 2 * mf.size());
@@ -1472,7 +1815,7 @@ struct Engine {
         } else {
             set(h_in, e.data(), sizeof(float) * N * n);
             OnCpu here(own_cpu);
-            if (ggml_backend_graph_compute(cpu, p.cpu.g) != GGML_STATUS_SUCCESS) fail("CPU graph failed");
+            if (ggml_backend_graph_compute(cpu, p.cpu.g) != GGML_STATUS_SUCCESS || look_failed) fail("CPU graph failed");
             st.cpu += since(t0);
         }
         t0 = clk::now();
@@ -1480,6 +1823,7 @@ struct Engine {
         if (has_draft && !streamed) for (int i = 0; i < NTAP; ++i) if (TAPS[i] < n_cpu)
             ggml_backend_tensor_set(feat, static_cast<const uint8_t *>(h_tap->data) + i * h_tap->nb[2], i * feat->nb[2], sizeof(float) * N * n);
         if (ggml_backend_graph_compute(gpu, p.gpu.g) != GGML_STATUS_SUCCESS) fail("GPU graph failed");
+        if (automatic) { fetch_tail(rc, p0, n); held_upto = p0; }      // replaced by the host's rows before the next pass: always the same bits
         if (rows) ggml_backend_tensor_get(ids, out, 0, 4 * rows);
         if (rows && lg) ggml_backend_tensor_get(logits, lg, 0, sizeof(float) * VOCAB * rows);
         st.gpu += since(t0);
@@ -1510,6 +1854,7 @@ struct Engine {
         if (has_draft) restore_rows(dpast, dring_pos, first, keep);
         past.drop_from(keep); dpast.drop_from(keep);
         n_past = keep; last = 0;
+        tail_old = cut = true;
         return true;
     }
     // Rows of positions a .. b-1, copied out of the session or into it, so that the caller can keep other conversations.
@@ -1517,7 +1862,7 @@ struct Engine {
     template <class F> void each_cache(bool recent, F && f) {       // f(tensor, position of each cell, its saved rows, index there)
         size_t i = 0;
         for (int l = 0; l < NLAYER; ++l) if (sliding(l) == recent) {
-            auto & s = l < n_cpu ? H : G;
+            auto & s = home(l);
             for (auto * x : {s.k[l], s.v[l]}) f(x, recent ? ring_pos : full_pos, past, i++);
         }
         i = 0;
@@ -1580,6 +1925,7 @@ struct Engine {
         for (int64_t p = std::max<int64_t>(0, n - WINDOW + 1); p < n; ++p)
             if (ring_pos[p % ring] != p || (has_draft && dring_pos[p % ring] != p)) fail("saved rows are incomplete");
         rebuilding = 0; n_past = n; last = 0;
+        held_upto = 0; tail_old = cut = true;
     }
     // proposes up to k tokens that follow `anchor`, the token at position n_past that has not been decoded yet
     int draft(int32_t anchor, int k, float p_min, int32_t * out) {
@@ -1656,6 +2002,13 @@ static wmg::Engine & session(void * h) {
 }
 
 extern "C" {
+// Raise this, and INTERFACE in muse_native.py, whenever a wmg_ function changes its arguments, results or meaning
+int wmg_interface() { return 1; }
+// Layers on the CPU, global layers whose history has a copy on the GPU, the positions that fit there, and the error of the
+// GPU's attention over a long history in millionths (0: not measured, the context is short)
+int wmg_layout(void * h, int64_t * out) {
+    GUARD(1, auto & e = session(h); out[0] = e.n_cpu; out[1] = e.held; out[2] = e.held_cap; out[3] = int64_t(e.look_error * 1e6); return 0;)
+}
 const char * wmg_error() { return g_err.c_str(); }
 void * wmg_open(const char * model, const char * drafter, const char * plugins, int n_ctx, int threads, int cpu_layers, int fast) {
     GUARD(nullptr, return new wmg::Engine(model, drafter, plugins, n_ctx, threads, cpu_layers, fast != 0);)

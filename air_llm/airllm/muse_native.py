@@ -19,6 +19,7 @@ _LOG = logging.getLogger(__name__)
 _LIB = Path(__file__).resolve().parent / "csrc" / "libwayra_muse.so"
 _PLUGINS = str(Path(os.environ.get("LLAMA_CPP", "/sandbox/llama.cpp")) / "build-hip/bin")
 N_VOCAB, MAX_BATCH, MAX_ROWS = 202048, 128, 16
+INTERFACE = 1      # version of the wmg_ functions this file is written for; wmg_interface() in wayra_muse.cpp
 # MAX_BATCH remains safe for callers using the original fixed-size API.
 DEFAULT_BATCH, MAX_PREFILL_BATCH = MAX_BATCH, 224
 # Batches of at least STREAM_MIN tokens take the engine's streamed path, which
@@ -51,6 +52,7 @@ def _load(path):
         ("wmg_draft", C.c_int, [C.c_void_p, C.c_int32, C.c_int, C.c_float, i32]),
         ("wmg_draft_p", C.c_int, [C.c_void_p, C.c_int32, C.c_int, i32, f32]),
         ("wmg_truncate", C.c_int, [C.c_void_p, C.c_int64, C.c_int64]),
+        ("wmg_layout", C.c_int, [C.c_void_p, C.POINTER(C.c_int64)]),
         ("wmg_get_rows", C.c_int, [C.c_void_p, C.c_int64, C.c_int64, C.c_int, C.POINTER(C.c_uint8), C.c_int64]),
         ("wmg_put_rows", C.c_int, [C.c_void_p, C.c_int64, C.c_int64, C.c_int, C.POINTER(C.c_uint8), C.c_int64]),
         ("wmg_pack", C.c_int64, [C.POINTER(C.c_uint8), C.c_int64, C.c_int, C.c_int, C.POINTER(C.c_uint8), C.c_int64]),
@@ -59,6 +61,7 @@ def _load(path):
         ("wmg_stats", None, [C.c_void_p, f64]),
         ("wmg_real_cores", C.c_int, [C.c_char_p, i32, C.c_int, i32]),
         ("wmg_cpu_quota", C.c_int, [C.c_char_p]),
+        ("wmg_interface", C.c_int, []),
     ):
         try:
             fn = getattr(lib, name)
@@ -66,6 +69,9 @@ def _load(path):
             raise RuntimeError(f"{path} is older than this code (it has no {name}); "
                                "rebuild it with airllm/csrc/build_muse.sh") from None
         fn.restype, fn.argtypes = res, args
+    if lib.wmg_interface() != INTERFACE:
+        raise RuntimeError(f"{path} has interface version {lib.wmg_interface()}, this code needs {INTERFACE}; "
+                           "rebuild it with airllm/csrc/build_muse.sh from the same commit")
     return lib
 
 
@@ -148,6 +154,10 @@ class RowCodec:
 class WayraMuse:
     """Native Muse Glimmer session. The first `cpu_layers` of the 52 layers run on the CPU, the rest on the GPU.
 
+    cpu_layers=0 shares out the free GPU memory automatically: the chat's history first, then as many
+    layers as fit. Layers move to the CPU as the chat grows. It tries to leave WAYRA_SPARE_VRAM_MIB
+    (default 256) free for other programs.
+
     A session owns one sequence. Exhaust or close the current stream before
     starting another. Low-level calls (including close) are not thread-safe;
     do not mix them with active generation. Use only one session per 4 GiB GPU.
@@ -166,7 +176,7 @@ class WayraMuse:
         self.needs_reopen = False
         self.n_ctx = _integer(n_ctx, "context size", 1, 131072)
         threads = _integer(threads, "threads", 0, 64)  # 0: one per real core
-        cpu_layers = _integer(cpu_layers, "CPU layers", 1, 52)
+        cpu_layers = _integer(cpu_layers, "CPU layers", 0, 52)
         prefill_batch = _integer(prefill_batch, "prefill_batch", DEFAULT_BATCH, MAX_PREFILL_BATCH)
         draft_path = os.fsencode(drafter) if drafter is not None else b""
         if drafter is not None and (not draft_path or b"\0" in draft_path):
@@ -185,6 +195,9 @@ class WayraMuse:
             self.handle = fn(*args, prefill_batch)
         if not self.handle:
             raise RuntimeError(self._error())
+        if not cpu_layers and self.layout()["gpu_error_ppm"] > 20000:
+            _LOG.warning("this llama.cpp adds up attention imprecisely on the GPU: beyond 32,000 tokens more of the work "
+                         "stays on the CPU. For more speed there, apply airllm/csrc/ggml_attention_fp32_sums.patch and rebuild it")
 
     def _error(self):
         return self.lib.wmg_error().decode()
@@ -226,6 +239,12 @@ class WayraMuse:
                                         None if lg is None else _ptr(lg, C.c_float)))
         ids = ids[:rows].tolist()
         return (ids, lg) if logits else ids
+
+    def layout(self):
+        """Where the work happens now: layers on the CPU, histories copied to the GPU, positions that fit there."""
+        out = np.zeros(4, np.int64)
+        self._check(self.lib.wmg_layout(self._session(), _ptr(out, C.c_int64)))
+        return dict(zip(("cpu_layers", "gpu_histories", "gpu_positions", "gpu_error_ppm"), out.tolist()))
 
     def rollback(self, n):
         """Drop the last n tokens of the most recent batch."""

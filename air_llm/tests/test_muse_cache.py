@@ -440,14 +440,15 @@ def same_draft(a, b):
 
 
 @needs_gpu
-def test_gpu_truncate_matches_rollback():
+@pytest.mark.parametrize('cpu_layers', [48, 0])          # fixed, and shared out automatically
+def test_gpu_truncate_matches_rollback(cpu_layers):
     # The same 200 positions reached by rollback within the last batch (trusted) and by truncating
     # 100 positions of a later batch must give identical logits, on the CPU (5 rows) and streamed (40)
     # paths, and identical drafts (a stale drafter cell would only cost speed, so text tests miss it).
     import numpy as np
     rng = random.Random(12)
     hist, probes = [200000] + text_ids(rng, 299), (text_ids(rng, 5), text_ids(rng, 40))
-    with m.WayraMuse(MODEL, DRAFTER, cpu_layers=48, n_ctx=512) as e:
+    with m.WayraMuse(MODEL, DRAFTER, cpu_layers=cpu_layers, n_ctx=512) as e:
         e.reset()
         e.decode(hist[:128], 0)
         e.decode(hist[128:256], 0)
@@ -467,13 +468,14 @@ def test_gpu_truncate_matches_rollback():
 
 
 @needs_gpu
-def test_gpu_truncate_after_ring_wrap():
+@pytest.mark.parametrize('cpu_layers', [48, 0])          # fixed, and shared out automatically
+def test_gpu_truncate_after_ring_wrap(cpu_layers):
     # n_ctx 4096: the sliding ring has 2048 + 128 = 2176 cells, so 2700 positions overwrite cells 0..523 and
     # both cuts below need saved rows. Each must give the same bits as before the later positions existed.
     import numpy as np
     rng = random.Random(13)
     hist, probes = [200000] + text_ids(rng, 2699), (text_ids(rng, 5), text_ids(rng, 40))   # CPU and streamed passes
-    with m.WayraMuse(MODEL, DRAFTER, cpu_layers=48, n_ctx=4096) as e:
+    with m.WayraMuse(MODEL, DRAFTER, cpu_layers=cpu_layers, n_ctx=4096) as e:
         trunc = e.lib.wmg_truncate
 
         def extend(a, b):
@@ -508,11 +510,12 @@ def test_gpu_truncate_after_ring_wrap():
 
 
 @needs_gpu
-def test_gpu_generate_reuses_the_previous_turn():
+@pytest.mark.parametrize('cpu_layers', [48, 0])          # fixed, and shared out automatically
+def test_gpu_generate_reuses_the_previous_turn(cpu_layers):
     rng = random.Random(14)
     p1 = [200000] + text_ids(rng, 150)
     kw = dict(n_draft=15, draft_policy='adaptive', copy_spans=True)
-    with m.WayraMuse(MODEL, DRAFTER, cpu_layers=48, n_ctx=1024) as e:
+    with m.WayraMuse(MODEL, DRAFTER, cpu_layers=cpu_layers, n_ctx=1024) as e:
         out1, _ = e.generate(p1, 32, reuse_cache=True, **kw)
         p2 = p1 + out1 + text_ids(rng, 20)
         out2, st2 = e.generate(p2, 32, reuse_cache=True, **kw)
@@ -522,3 +525,134 @@ def test_gpu_generate_reuses_the_previous_turn():
         diverge = next((i for i, (a, b) in enumerate(zip(out2, ref)) if a != b), None)
         print('reuse vs fresh: reused', st2['reused'], 'of', len(p2), 'first divergence', diverge,
               'prefill %.2f s vs %.2f s' % (st2['prefill_s'], st3['prefill_s']))
+
+
+@needs_gpu
+def test_gpu_layers_move_as_the_chat_grows_and_shrinks(monkeypatch):
+    # Keep so much GPU memory free that the history outgrows its first place after about 8,000 positions. A layer then moves
+    # to the CPU; cutting the chat back brings it to the GPU again, with the same bits as before.
+    import numpy as np
+    rng = random.Random(15)
+    kw = dict(n_ctx=131072, prefill_batch=224)
+    spare = 400                                                 # no longer room for all histories at full length
+    for _ in range(6):                                          # what is free differs from run to run: measure, then adjust
+        monkeypatch.setenv('WAYRA_SPARE_VRAM_MIB', str(spare))
+        with m.WayraMuse(MODEL, DRAFTER, cpu_layers=0, **kw) as e:
+            start = e.layout()
+        if start['cpu_layers'] == 52:
+            pytest.skip('this GPU has no room for a layer')
+        if 5000 < start['gpu_positions'] < 10000:
+            break
+        spare += (start['gpu_positions'] - 8192) * 13 * 544 // 2**20
+    with m.WayraMuse(MODEL, DRAFTER, cpu_layers=0, **kw) as e:
+        first = e.layout()
+        n = first['gpu_positions'] - 2048 - 64          # a request leaves room for 2,048 more
+        assert first['cpu_layers'] < 52 and first['gpu_histories'] == 13 and 2000 < n < 8000
+        hist = [200000] + text_ids(rng, n + 2300)
+
+        def look(n):
+            out = []
+            for probe in hist[100:105], hist[200:240]:              # CPU and streamed passes
+                out.append(e.decode(probe, 1, logits=True)[1][0].copy())
+                e.rollback(len(probe))
+            return out, e.draft_p(hist[n - 1], 7)
+
+        def extend(a, b):
+            for i in range(a, b, 224):
+                e.decode(hist[i:min(i + 224, b)], 0)
+
+        extend(0, n)
+        before = look(n)
+        extend(n, n + 2300)
+        moved = e.layout()
+        assert moved['cpu_layers'] == first['cpu_layers'] + 1 and moved['gpu_positions'] > n + 2300
+        far = look(n + 2300)
+        assert all(np.isfinite(x).all() for x in far[0])
+        assert e.lib.wmg_truncate(e.handle, n + 2300, n) == 1
+        after = look(n)
+        assert e.layout()['cpu_layers'] == first['cpu_layers']
+        assert all(np.array_equal(x, y) for x, y in zip(after[0], before[0])) and same_draft(after[1], before[1])
+
+
+def repeat_rows(e, hist, far):
+    # Makes a chat of `far` positions out of copies of the real rows of `hist` (2,240 tokens).
+    import numpy as np
+    u8, read, wide = lambda x: m._ptr(x, m.C.c_uint8), len(hist), 2176
+    for i in range(0, read, 224):
+        e.decode(hist[i:i + 224], 0)
+    old, new = np.zeros(13 * 1024 * 2000, np.uint8), np.zeros(59 * 1024 * wide, np.uint8)
+    assert not e.lib.wmg_get_rows(e.handle, 0, 2000, 0, u8(old), old.nbytes)
+    assert not e.lib.wmg_get_rows(e.handle, read - wide, read, 1, u8(new), new.nbytes)
+    assert not e.lib.wmg_rebuild(e.handle, far)
+    for a in range(0, far, 2000):
+        assert not e.lib.wmg_put_rows(e.handle, a, a + 2000, 0, u8(old), old.nbytes)
+    assert not e.lib.wmg_put_rows(e.handle, far - wide, far, 1, u8(new), new.nbytes) and not e.lib.wmg_rebuild(e.handle, 0)
+
+
+@needs_gpu
+def test_gpu_long_chats_need_a_precise_card():
+    # 40,000 positions made of copies of real rows. A card that adds up attention in 16 bits must leave the CPU's part to the
+    # CPU there, and take it back for a short chat.
+    import numpy as np
+    rng, far = random.Random(16), 40000
+    hist = [200000] + text_ids(rng, 2239)
+    with m.WayraMuse(MODEL, DRAFTER, cpu_layers=0, n_ctx=131072, prefill_batch=224) as e:
+        e.decode(hist[:5], 1)
+        near = e.layout()
+        assert near['gpu_histories'] == 13 and near['gpu_error_ppm'] > 0
+        e.reset()
+        repeat_rows(e, hist, far)
+        for n in 5, 40, 5:                                      # CPU, streamed, CPU again
+            _, lg = e.decode(hist[100:100 + n], 1, logits=True)
+            assert np.isfinite(lg).all()
+        there = e.layout()
+        assert (there['gpu_histories'] == 13) == (near['gpu_error_ppm'] <= 20000)
+        assert there['gpu_histories'] >= (52 - there['cpu_layers'] + 3) // 4 and there['gpu_positions'] >= far + 50
+        e.reset()
+        e.decode(hist[:5], 1)
+        assert e.layout() == near
+
+
+@needs_gpu
+def test_gpu_works_with_almost_no_free_memory(monkeypatch):
+    rng = random.Random(3)
+    ids, kw = [200000] + text_ids(rng, 599), dict(n_ctx=2048, prefill_batch=224)
+    monkeypatch.setenv('WAYRA_SPARE_VRAM_MIB', 'lots')
+    with pytest.raises(RuntimeError, match='WAYRA_SPARE_VRAM_MIB must be a whole number'):
+        m.WayraMuse(MODEL, DRAFTER, **kw)
+    monkeypatch.setenv('WAYRA_SPARE_VRAM_MIB', '1000000')       # leave more free than there is: nothing for layers or histories
+    texts = []
+    for cpu_layers in (0, 52):
+        with m.WayraMuse(MODEL, DRAFTER, cpu_layers=cpu_layers, **kw) as e:
+            assert e.layout()['cpu_layers'] == 52 and e.layout()['gpu_histories'] == 0
+            texts.append([e.generate(x, 24, reuse_cache=True)[0] for x in (ids, ids[:400] + ids[:50])])
+    assert texts[0] == texts[1]
+
+
+@needs_gpu
+def test_gpu_imprecise_copies_end_with_little_memory(monkeypatch):
+    # So little GPU memory that not even 32,768 positions of all histories fit: a chat that grows past them must still give
+    # up the copies on a card that adds up attention in 16 bits.
+    rng, far = random.Random(17), 30000
+    hist, kw = [200000] + text_ids(rng, 2239), dict(n_ctx=131072, prefill_batch=224)
+    with m.WayraMuse(MODEL, DRAFTER, cpu_layers=0, **kw) as e:
+        spare = 256 + (52 - e.layout()['cpu_layers']) * 260
+    for _ in range(8):                                          # what is free differs from run to run: measure, then adjust
+        monkeypatch.setenv('WAYRA_SPARE_VRAM_MIB', str(spare))
+        with m.WayraMuse(MODEL, DRAFTER, cpu_layers=0, **kw) as e:
+            start = e.layout()
+            if start['cpu_layers'] < 52 or not start['gpu_histories']:
+                spare += 100 if start['cpu_layers'] < 52 else -100
+                continue
+            if not 14000 < start['gpu_positions'] < 25000:
+                spare += (start['gpu_positions'] - 19000) * 13 * 544 // 2**20
+                continue
+            repeat_rows(e, hist, far)
+            e.decode(hist[100:105], 1)
+            assert 0 < e.layout()['gpu_histories'] < 13
+            for i in range(0, 2912, 224):
+                e.decode((hist + hist)[i:i + 224], 0)
+            e.decode(hist[100:105], 1)
+            assert (e.layout()['gpu_histories'] > 0) == (start['gpu_error_ppm'] <= 20000)
+            return
+    pytest.skip('found no setting with little memory on this GPU')

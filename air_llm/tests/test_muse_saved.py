@@ -499,8 +499,9 @@ def same(x, y):
 
 
 @gpu
-def test_gpu_saved_chat_is_restored_exactly(tmp_path):
-    with Real(n_ctx=4096, cpu_layers=48) as e:
+@pytest.mark.parametrize('cpu_layers', [48, 0])          # fixed, and shared out automatically
+def test_gpu_saved_chat_is_restored_exactly(tmp_path, cpu_layers):
+    with Real(n_ctx=4096, cpu_layers=cpu_layers) as e:
         saved = e.store(tmp_path / 'chats', ram_bytes=0)            # everything is read back from the files
         e.read(0, 2400)
         at_2400 = e.look(2400)

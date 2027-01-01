@@ -68,7 +68,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"muse-glimmer-1.5-30b","messages":[{"role":"user","content":"What is 2+2?"}],"max_tokens":256,"stream":true}'
 ```
 
-The server is text-only and answers one request at a time. Set `WAYRA_API_KEY` before you open it to other machines. For a 128k context on a 4 GB card, use `--n-ctx 131072 --muse-cpu-layers 50`. All options, saved chats and limits: [Muse server guide](https://github.com/DevElCuy/WayraLLM/blob/main/docs/muse-server.md). For Qwen4, see the commands on its [wiki page](https://github.com/DevElCuy/WayraLLM/wiki/Benchmarks-Qwen4-35B-A3B).
+The server is text-only and answers one request at a time. Set `WAYRA_API_KEY` before you open it to other machines. For a 128k context on a 4 GB card, use `--n-ctx 131072 --muse-cpu-layers 50`. Pass `--muse-cpu-layers 0` to let the server share GPU memory automatically (experimental). All options, saved chats and limits: [Muse server guide](https://github.com/DevElCuy/WayraLLM/blob/main/docs/muse-server.md). For Qwen4, see the commands on its [wiki page](https://github.com/DevElCuy/WayraLLM/wiki/Benchmarks-Qwen4-35B-A3B).
 
 ### Any Hugging Face model: layer streaming
 

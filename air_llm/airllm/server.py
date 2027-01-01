@@ -885,7 +885,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
     model = parser.add_mutually_exclusive_group(required=True)
     model.add_argument("--muse-model", help="Muse Glimmer 1.5 target GGUF")
     parser.add_argument("--muse-drafter", help="Matching Muse 1.5 DFlash-2 GGUF (optional)")
-    parser.add_argument("--muse-cpu-layers", type=int, help="Muse CPU layers (default: 48)")
+    parser.add_argument("--muse-cpu-layers", type=int, help="Muse layers on the CPU, fixed (default: 48); 0 shares out the free GPU memory automatically")
     parser.add_argument("--muse-prefill-batch", type=int, choices=range(128, 225), metavar="128..224",
                         help="Muse prompt batch (default: 224; smaller batches are slower but use less VRAM)")
     parser.add_argument("--muse-direct", action="store_true", help="Prefill the assistant-to-user header")

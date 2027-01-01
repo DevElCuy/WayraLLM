@@ -319,6 +319,24 @@ def test_stale_library_asks_for_rebuild(monkeypatch):
         m._load('/build/libwayra_muse.so')
 
 
+@pytest.mark.parametrize('there', [m.INTERFACE - 1, m.INTERFACE + 1])
+def test_library_with_another_interface_is_refused(monkeypatch, there):
+    class OtherBuild:
+        def __getattr__(self, name):
+            fn = lambda: there
+            setattr(self, name, fn)
+            return fn
+
+    monkeypatch.setattr(m.C, 'CDLL', lambda path: OtherBuild())
+    with pytest.raises(RuntimeError, match=f'interface version {there}, this code needs {m.INTERFACE}; rebuild it'):
+        m._load('/build/libwayra_muse.so')
+
+
+@needs_lib
+def test_built_library_has_the_interface_of_this_code():
+    assert m._load(m._LIB).wmg_interface() == m.INTERFACE
+
+
 def test_empty_drafter_path():
     with pytest.raises(ValueError, match='drafter'):
         m.WayraMuse('unused', drafter='')

@@ -97,6 +97,27 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   Python the default is still 128; use
   `WayraMuse(..., cpu_layers=48, prefill_batch=224)`. When calling `decode`
   directly, chunk by `engine.prefill_batch` (legacy `MAX_BATCH` remains 128).
+- The default fixed split keeps 48 of the 52 layers on the CPU. Pass
+  `--muse-cpu-layers 0` (or `cpu_layers=0` in Python) to opt in to experimental
+  automatic placement. In 13 layers every new token looks back over the whole
+  chat; a copy of that history goes to the GPU first, in 8 bits, and the rest of
+  the memory holds whole layers. As a chat grows, layers move to the CPU, and they
+  come back for a short chat. Ordinary memory keeps the exact history. It tries to
+  leave 256 MiB free for other programs (`WAYRA_SPARE_VRAM_MIB`); that is a target,
+  not a guarantee. Tested on an AMD RX 6400; on an NVIDIA L4 only speed has been
+  measured so far.
+- **For fast chats beyond 32,000 tokens, build llama.cpp with
+  `airllm/csrc/ggml_attention_fp32_sums.patch`.** Without it, attention on the GPU is
+  added up in 16 bits. In a 129,000-token test chat that repeated the same code over
+  and over, that made Muse's predictions worse; in one of 128,000 tokens without
+  repeats there was no measurable loss. With automatic placement and
+  `--n-ctx` above 32,768, the server tests the sums at start. If the sums are not
+  precise it says so, and beyond 32,000 tokens it stops assigning CPU-layer global
+  attention to the GPU's 8-bit history copy. The fixed split is unchanged. On an RX
+  6400 with the patch, six replies in a 129,000-token chat were written at 4.1
+  instead of 3.2 tokens/s when the candidate was constrained to the baseline tokens
+  (forced replay, wait included). In free generation the candidate wrote 3.96
+  tokens/s and matched 2 of 6 baseline replies exactly; one run per arm.
 - By default Muse runs one CPU thread per real core. It asks the system which
   CPUs share a core, respects `taskset` and container CPU limits, and keeps
   each thread on its own core while it computes. Set the number with `--threads`;
